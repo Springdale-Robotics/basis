@@ -35,3 +35,9 @@ export * from './image-parse.js';
 
 // Bug reports
 export * from './bug-reports.js';
+
+// Receipt OCR -> inventory import
+export * from './receipts.js';
+
+// Box-level settings (LLM model selection, etc.) — not household-scoped
+export * from './system-settings.js';

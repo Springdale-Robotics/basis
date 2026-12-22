@@ -47,8 +47,9 @@ End-to-end without a VPS (`lvh.me` and all its subdomains resolve to
 
 ```bash
 # 1. sign up + claim "smith" via http://localhost:5174, comp the account
-#    (server/scripts/comp.ts), generate a claim code — or exercise the boxes
-#    API directly. You end up with a tenantId + tunnelToken.
+#    (npm run comp -- --email you@example.com --tier streaming), generate a
+#    claim code — or exercise the boxes API directly. You end up with a
+#    tenantId + tunnelToken.
 # 2. run a stand-in for the customer box:
 ./dev.sh frpc-demo --token <tunnelToken> --tenant <tenantId> --subdomain smith --local-port 3000
 # 3. request through the tunnel:
@@ -101,6 +102,21 @@ To point a local main-app checkout at this control plane, run it with
 
 5. Watch the wildcard cert issue (`journalctl -u caddy -f`), then set
    `BACKUP_REMOTE_CMD` in `/opt/basis-cloud/.env` for offsite backups (below).
+
+## Comping accounts (beta)
+
+To give someone free access without Stripe: have them sign up and claim a
+subdomain at home-basis.com, then on the VPS:
+
+```bash
+sudo basis-comp --email family@example.com --tier streaming   # or --tier basic
+sudo basis-comp --email family@example.com --remove           # revoke the comp
+```
+
+The wrapper (installed by `provision.sh`) loads the service env and runs the
+CLI shipped in the release. Comped subscriptions carry no Stripe objects and
+the webhook state machine never touches them. Locally, use
+`npm run comp -- --email … --tier …` against the dev database.
 
 ## Release & update
 
@@ -175,3 +191,25 @@ Run one manually: `sudo systemctl start basis-cloud-backup.service`.
   checked against the release's `frp_sha256_checksums.txt`); keep the pin in
   sync with the box-side installer (`backend/src/modules/install/
   installer-commands.ts`) and `cloud/dev.sh`.
+
+## Pre-launch checklist (before the first paying customer)
+
+- [ ] **Swap the full Stripe secret key for a restricted key, then roll the
+  sk_live key.** Create it in Dashboard → Developers → API keys → "Create
+  restricted key" with only: Checkout Sessions (write), Customers (write),
+  Subscriptions (read), Billing portal sessions (write). Put the `rk_live_...`
+  in `/opt/basis-cloud/.env` (the code accepts either key type), verify
+  checkout still works, then roll the original secret key. Rationale: the full
+  key has passed through chat/dev machines during setup, and a restricted key
+  caps the blast radius of a compromised VPS (no refunds, no full account
+  read).
+- [ ] **Live Stripe keys never go in `cloud/server/.env.local`** (the local
+  dev env). Dev + `./dev.sh stripe` must use test-mode keys only — a live key
+  in dev means local testing creates real customers and real charges.
+- [ ] Customer portal configuration saved in the dashboard (Settings →
+  Billing → Customer portal) — the "Manage billing" button errors until then.
+- [ ] Revenue recovery set to cancel subscriptions after ~2 weeks of failed
+  retries, matching `GRACE_PERIOD_DAYS=14` (see "Provisioning" above).
+- [ ] Decide the PSL / separate-tenant-domain question before scale (tenants
+  currently share the registrable domain with the marketing site).
+- [ ] SMTP email for the cloud accounts (password reset) before strangers pay.

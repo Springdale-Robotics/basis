@@ -2,7 +2,7 @@ import { useState, useCallback, useEffect } from 'react';
 import { useQueryClient, useMutation } from '@tanstack/react-query';
 import {
   Camera, Link, FileText, FileUp, Upload, Loader2, AlertCircle, Check, X,
-  ChevronRight, ChevronLeft, ChevronDown, RotateCw,
+  ChevronRight, ChevronLeft, ChevronDown, RotateCw, Table, Download,
 } from 'lucide-react';
 import {
   Dialog,
@@ -22,13 +22,26 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/component
 import { cn } from '@/lib/utils';
 import { recipesApi, type ImportSession, type IngredientMatch, type ParsedRecipe } from '@/api/recipes';
 import { inventoryApi } from '@/api/inventory';
-import { deduplicateIngredientMatches, normalizeIngredientName } from '@/lib/recipe-utils';
+import { deduplicateIngredientMatches, dedupeKeyFor } from '@/lib/recipe-utils';
 import { useBatchImageProcessing, type BatchItem } from '@/hooks/useBatchImageProcessing';
 import { FileSourcePicker } from '@/components/shared/FileSourcePicker';
+import { ReconcileIngredientsDialog } from '@/components/recipes/ReconcileIngredientsDialog';
+import { QuantityInput } from '@/components/recipes/QuantityInput';
+import { useIngredientReconciliation } from '@/hooks/useIngredientReconciliation';
+import { toast } from '@/hooks/useToast';
 import { BulkIngredientActions } from './BulkIngredientActions';
 import { IngredientMatchRow } from './IngredientMatchRow';
 
-type BulkMode = 'image' | 'url' | 'text' | 'file';
+type BulkMode = 'image' | 'url' | 'text' | 'file' | 'spreadsheet';
+/**
+ * Mirrors llmFailureWarning() in backend/src/services/llm-recipe-parser.ts —
+ * keep the prefix in step with it.
+ */
+const CLAUDE_FAILURE_PREFIX = "Claude couldn't help with this recipe:";
+function isClaudeFailureWarning(warning: string): boolean {
+  return warning.startsWith(CLAUDE_FAILURE_PREFIX);
+}
+
 type BulkStep = 'mode' | 'input' | 'processing' | 'ocr-review' | 'recipe-review' | 'catalog' | 'confirm';
 
 // Per-recipe batch item. The image/upload/polling lifecycle is owned by
@@ -48,6 +61,12 @@ interface BulkImportRecipeDialogProps {
    */
   initialFiles?: File[];
   /**
+   * Recipes already read out of photographs, one string each, arriving from a
+   * capture session. They skip straight to the text review — the reading has
+   * happened, but nobody has looked at it yet.
+   */
+  initialTextEntries?: string[];
+  /**
    * Render without the outer <Dialog> wrapper — useful when this flow is
    * embedded inside another dialog (e.g., the unified ImportRecipeDialog
    * mounts this body when the user uploads multiple files).
@@ -55,7 +74,7 @@ interface BulkImportRecipeDialogProps {
   embedded?: boolean;
 }
 
-export function BulkImportRecipeDialog({ open, onOpenChange, onSuccess, initialFiles, embedded = false }: BulkImportRecipeDialogProps) {
+export function BulkImportRecipeDialog({ open, onOpenChange, onSuccess, initialFiles, initialTextEntries, embedded = false }: BulkImportRecipeDialogProps) {
   const [mode, setMode] = useState<BulkMode | null>(null);
   const [step, setStep] = useState<BulkStep>('mode');
   const {
@@ -74,6 +93,10 @@ export function BulkImportRecipeDialog({ open, onOpenChange, onSuccess, initialF
   const [textEntries, setTextEntries] = useState<string[]>(['']);
   // Shared source picker for both image and .recipe file modes.
   const [filePickerOpen, setFilePickerOpen] = useState(false);
+  // Rows the template gave us that couldn't be used, kept so they can be
+  // named rather than silently dropped.
+  const [spreadsheetSkipped, setSpreadsheetSkipped] = useState<Array<{ rowNumber: number; reason: string }>>([]);
+  const [spreadsheetBusy, setSpreadsheetBusy] = useState(false);
   const queryClient = useQueryClient();
 
   const activeItems = items.filter(i => !i.excluded);
@@ -156,18 +179,25 @@ export function BulkImportRecipeDialog({ open, onOpenChange, onSuccess, initialF
         sourceType: 'text' as const,
         sourceData: item.ocrText || '',
         rawText: item.ocrText || '',
+        // So each recipe keeps the photograph it was read from. Absent for
+        // pasted text and URLs, which have no photograph.
+        imageSessionIds: item.imageSessionId ? [item.imageSessionId] : undefined,
       }));
       return recipesApi.startBatchImport(entries);
     },
     onSuccess: async (data) => {
-      // Map session IDs back to items
+      // Results come back one per entry, in order, including the ones that
+      // failed — so a recipe that couldn't be read is shown as failed against
+      // its own row rather than silently shifting every session id after it
+      // onto the wrong recipe.
       const readyIds = readyItems.map(i => i.id);
       setItems(prev => prev.map(item => {
         const idx = readyIds.indexOf(item.id);
-        if (idx >= 0 && data.sessionIds[idx]) {
-          return { ...item, importSessionId: data.sessionIds[idx] };
-        }
-        return item;
+        const result = idx >= 0 ? data.results[idx] : undefined;
+        if (!result) return item;
+        return result.status === 'failed'
+          ? { ...item, status: 'failed' as const, error: result.error }
+          : { ...item, importSessionId: result.sessionId! };
       }));
 
       // Fetch all sessions
@@ -182,6 +212,15 @@ export function BulkImportRecipeDialog({ open, onOpenChange, onSuccess, initialF
       }
       setImportSessions(sessions);
       setIngredientMatches(matches);
+      // The review screen doesn't list per-recipe parse warnings, so surface a
+      // Claude failure (bad key, no credit, …) once — otherwise every recipe
+      // would silently fall back to basic parsing.
+      const claudeFailures = new Set(
+        [...sessions.values()].flatMap((s) => (s.parseWarnings ?? []).filter(isClaudeFailureWarning))
+      );
+      for (const warning of claudeFailures) {
+        toast({ title: 'Some recipes used basic parsing', description: warning, variant: 'destructive' });
+      }
       setStep('recipe-review');
     },
   });
@@ -197,9 +236,27 @@ export function BulkImportRecipeDialog({ open, onOpenChange, onSuccess, initialF
         }));
       return recipesApi.confirmBatchImport(sessions);
     },
-    onSuccess: () => {
+    onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ['recipes'] });
       queryClient.invalidateQueries({ queryKey: ['inventory'] });
+
+      // Partial success is a real outcome for a batch of forty, and closing
+      // on it silently would leave the user believing everything saved.
+      const failures = data.results.filter(r => r.status === 'failed');
+      if (failures.length > 0) {
+        toast({
+          title: `Saved ${data.recipeIds.length} of ${data.results.length} recipes`,
+          description: `${failures.length} couldn't be saved: ${failures[0].error}`,
+          variant: 'destructive',
+        });
+        setItems(prev => prev.map(item => {
+          const failure = failures.find(f => f.sessionId === item.importSessionId);
+          return failure ? { ...item, status: 'failed' as const, error: failure.error } : item;
+        }));
+        onSuccess?.();
+        return;
+      }
+
       onSuccess?.();
       handleClose();
     },
@@ -238,7 +295,11 @@ export function BulkImportRecipeDialog({ open, onOpenChange, onSuccess, initialF
 
   // Handle ingredient match update — apply to all sessions that use this ingredient
   const handleMatchUpdate = useCallback((parsedName: string, matchedItemId?: string, matchedItemName?: string, unit?: string) => {
-    const key = normalizeIngredientName(parsedName);
+    // Find the group by the same key it was grouped under, whichever match in
+    // it happens to carry that name.
+    const key = [...deduplicatedIngredients.entries()]
+      .find(([, g]) => g.matches.some(m => m.parsedName === parsedName))?.[0];
+    if (!key) return;
     const group = deduplicatedIngredients.get(key);
     if (!group) return;
 
@@ -248,7 +309,7 @@ export function BulkImportRecipeDialog({ open, onOpenChange, onSuccess, initialF
         const sessionMatches = next.get(sessionId);
         if (sessionMatches) {
           next.set(sessionId, sessionMatches.map(m =>
-            normalizeIngredientName(m.parsedName) === key
+            dedupeKeyFor(m) === key
               ? { ...m, matchedItemId, matchedItemName, matchStatus: matchedItemId ? 'manual' as const : 'unmatched' as const, modifiedUnit: unit }
               : m
           ));
@@ -275,19 +336,13 @@ export function BulkImportRecipeDialog({ open, onOpenChange, onSuccess, initialF
     });
   }, []);
 
-  // Create all unmatched
+  const reconciliation = useIngredientReconciliation(handleMatchUpdate);
+
+  // Create all unmatched — via the look-alike check, which is invisible when
+  // there is nothing to settle.
   const handleCreateAllUnmatched = useCallback(async () => {
-    const unmatched = allIngredientMatches.filter(m => !m.matchedItemId);
-    for (const match of unmatched) {
-      try {
-        const result = await handleCreateNewItem(match.parsedName, match.parsedUnit);
-        handleMatchUpdate(match.parsedName, result.itemId, result.itemName);
-      } catch {
-        // Continue
-      }
-    }
-    rematchMutation.mutate();
-  }, [allIngredientMatches, handleCreateNewItem, handleMatchUpdate, rematchMutation]);
+    await reconciliation.begin(allIngredientMatches.filter(m => !m.matchedItemId));
+  }, [allIngredientMatches, reconciliation]);
 
   // ========== START PROCESSING ==========
 
@@ -311,10 +366,36 @@ export function BulkImportRecipeDialog({ open, onOpenChange, onSuccess, initialF
   // detected inside the single-recipe dialog), skip the mode picker and
   // start processing immediately. Image files → image mode; .recipe JSON
   // files → file mode.
+  // Recipes read from a photographing session: already text, not yet looked at.
+  useEffect(() => {
+    if (!open || !initialTextEntries?.length) return;
+    if (items.length > 0) return;
+    setMode('text');
+    setItems(
+      initialTextEntries.map((text, i) => ({
+        id: `captured-${i}`,
+        label: text.split('\n')[0]?.slice(0, 40) || `Recipe ${i + 1}`,
+        status: 'ready' as const,
+        ocrText: text,
+      }))
+    );
+    setStep('ocr-review');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, initialTextEntries]);
+
   useEffect(() => {
     if (!open || !initialFiles?.length) return;
     if (items.length > 0) return; // Don't double-load if user reopens
     const firstFile = initialFiles[0];
+    // A spreadsheet is a whole collection in one file, so it is read on the
+    // server and goes straight to parsing — there is no per-file step and
+    // nothing to review as text.
+    if (/\.(xlsx|xls|csv)$/i.test(firstFile.name)) {
+      setMode('spreadsheet');
+      setStep('input');
+      void handleSpreadsheet([firstFile]);
+      return;
+    }
     const isImage = firstFile.type.startsWith('image/');
     if (isImage) {
       const dt = new DataTransfer();
@@ -352,6 +433,53 @@ export function BulkImportRecipeDialog({ open, onOpenChange, onSuccess, initialF
       ocrText: text,
     })));
   }, [textEntries]);
+
+  /**
+   * Read a filled-in template into the same items every other source produces.
+   *
+   * The server turns each row into recipe text and creates nothing, so from
+   * here on a spreadsheet is indistinguishable from pasted text — same review,
+   * same ingredient matching, same reconciliation before anything is saved.
+   */
+  const handleSpreadsheet = useCallback(async (files: FileList | File[] | null) => {
+    const file = files?.[0];
+    if (!file) return;
+
+    setSpreadsheetBusy(true);
+    setSpreadsheetSkipped([]);
+    try {
+      const { recipes, skipped, warnings } = await recipesApi.importSpreadsheet(file);
+      setSpreadsheetSkipped(skipped);
+      for (const warning of warnings) toast({ title: warning });
+
+      if (recipes.length === 0) {
+        toast({
+          variant: 'destructive',
+          title: 'No recipes in that file',
+          description: skipped[0]?.reason ?? 'Every row was empty or missing a title.',
+        });
+        return;
+      }
+
+      setItems(recipes.map((recipe, i) => ({
+        id: `sheet-${i}-${recipe.rowNumber}`,
+        label: recipe.title,
+        status: 'ready' as const,
+        ocrText: recipe.text,
+      })));
+      // Row text needs no OCR review — it is exactly what was typed.
+      setStep('processing');
+      parseAllMutation.mutate();
+    } catch (e) {
+      toast({
+        variant: 'destructive',
+        title: 'Could not read that spreadsheet',
+        description: (e as Error).message,
+      });
+    } finally {
+      setSpreadsheetBusy(false);
+    }
+  }, [setItems, parseAllMutation]);
 
   // Get the currently viewed recipe in review step
   const activeImportSession = (() => {
@@ -420,6 +548,7 @@ export function BulkImportRecipeDialog({ open, onOpenChange, onSuccess, initialF
                 { mode: 'url' as BulkMode, icon: Link, label: 'From URLs', desc: 'Paste recipe URLs, one per line' },
                 { mode: 'text' as BulkMode, icon: FileText, label: 'Paste Recipes', desc: 'Paste recipe text directly' },
                 { mode: 'file' as BulkMode, icon: FileUp, label: 'Upload Files', desc: 'Upload .recipe files' },
+                { mode: 'spreadsheet' as BulkMode, icon: Table, label: 'Spreadsheet', desc: 'Fill in our template and upload it' },
               ]).map(opt => (
                 <Card
                   key={opt.mode}
@@ -513,6 +642,60 @@ export function BulkImportRecipeDialog({ open, onOpenChange, onSuccess, initialF
                 </div>
               )}
 
+              {mode === 'spreadsheet' && (
+                <div className="space-y-3">
+                  <div className="space-y-1">
+                    <Label>Start from the template</Label>
+                    <p className="text-sm text-muted-foreground">
+                      One recipe per row. Put each ingredient and each step on its own line
+                      inside the cell — in Excel and Google Sheets that&apos;s Alt+Enter.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
+                    <Button asChild type="button" variant="outline" size="sm">
+                      <a href="/basis-recipes-template.xlsx" download>
+                        <Download className="mr-2 h-4 w-4" />
+                        Excel template
+                      </a>
+                    </Button>
+                    <Button asChild type="button" variant="outline" size="sm">
+                      <a href="/basis-recipes-template.csv" download>
+                        <Download className="mr-2 h-4 w-4" />
+                        CSV template
+                      </a>
+                    </Button>
+                  </div>
+
+                  <Button
+                    type="button"
+                    className="w-full"
+                    disabled={spreadsheetBusy}
+                    onClick={() => setFilePickerOpen(true)}
+                  >
+                    {spreadsheetBusy ? (
+                      <><Loader2 className="mr-2 h-4 w-4 animate-spin" /> Reading…</>
+                    ) : (
+                      <><Table className="mr-2 h-4 w-4" /> Upload filled-in template</>
+                    )}
+                  </Button>
+
+                  {spreadsheetSkipped.length > 0 && (
+                    <Alert>
+                      <AlertCircle className="h-4 w-4" />
+                      <AlertDescription className="space-y-1">
+                        <p>{spreadsheetSkipped.length} row{spreadsheetSkipped.length === 1 ? '' : 's'} couldn&apos;t be used:</p>
+                        <ul className="text-xs">
+                          {spreadsheetSkipped.slice(0, 6).map(s => (
+                            <li key={s.rowNumber}>Row {s.rowNumber} — {s.reason}</li>
+                          ))}
+                        </ul>
+                      </AlertDescription>
+                    </Alert>
+                  )}
+                </div>
+              )}
+
               {mode === 'file' && (
                 <div className="space-y-2">
                   <Label>Select .recipe files</Label>
@@ -543,6 +726,9 @@ export function BulkImportRecipeDialog({ open, onOpenChange, onSuccess, initialF
                 <Button variant="outline" onClick={() => { setStep('mode'); setMode(null); setItems([]); }}>
                   <ChevronLeft className="mr-2 h-4 w-4" /> Back
                 </Button>
+                {/* A spreadsheet starts as soon as it is uploaded — there is
+                    nothing further to choose, so no second button to press. */}
+                {mode !== 'spreadsheet' && (
                 <Button
                   onClick={() => {
                     if (mode === 'url') prepareUrlItems();
@@ -559,6 +745,7 @@ export function BulkImportRecipeDialog({ open, onOpenChange, onSuccess, initialF
                   Start Processing
                   <ChevronRight className="ml-2 h-4 w-4" />
                 </Button>
+                )}
               </div>
             </div>
           )}
@@ -716,10 +903,10 @@ export function BulkImportRecipeDialog({ open, onOpenChange, onSuccess, initialF
                       <CardContent className="p-2 max-h-40 overflow-y-auto space-y-1">
                         {((ov.ingredients as typeof recipe.ingredients) || recipe.ingredients).map((ing, i) => (
                           <div key={i} className="flex items-center gap-1">
-                            <Input className="w-14 h-7 text-xs px-1" placeholder="Qty" value={ing.quantity ?? ''} onChange={(e) => {
+                            <QuantityInput className="w-14 h-7 text-xs px-1" placeholder="Qty" value={ing.quantity} onValueChange={(quantity) => {
                               const current = (ov.ingredients as typeof recipe.ingredients) || [...recipe.ingredients];
                               const updated = [...current];
-                              updated[i] = { ...updated[i], quantity: e.target.value ? parseFloat(e.target.value) : undefined };
+                              updated[i] = { ...updated[i], quantity };
                               setActiveOverrides({ ingredients: updated });
                             }} />
                             <Input className="w-14 h-7 text-xs px-1" placeholder="Unit" value={ing.unit ?? ''} onChange={(e) => {
@@ -807,7 +994,7 @@ export function BulkImportRecipeDialog({ open, onOpenChange, onSuccess, initialF
 
               <div className="space-y-2 max-h-[40vh] overflow-y-auto">
                 {allIngredientMatches.map((match, i) => {
-                  const group = deduplicatedIngredients.get(normalizeIngredientName(match.parsedName));
+                  const group = deduplicatedIngredients.get(dedupeKeyFor(match));
                   return (
                     <div key={i}>
                       <IngredientMatchRow
@@ -887,16 +1074,36 @@ export function BulkImportRecipeDialog({ open, onOpenChange, onSuccess, initialF
           open={filePickerOpen}
           onOpenChange={setFilePickerOpen}
           onSelect={(files) => {
-            if (mode === 'file') {
+            if (mode === 'spreadsheet') {
+              void handleSpreadsheet(files);
+            } else if (mode === 'file') {
               handleRecipeFiles(files);
             } else {
               handleImageFiles(files);
             }
           }}
-          accept={mode === 'file' ? '.recipe' : 'image/jpeg,image/png,image/gif,image/webp,image/heic'}
-          multiple
-          title={mode === 'file' ? 'Add .recipe files' : 'Add recipe images'}
+          accept={
+            mode === 'spreadsheet'
+              ? '.xlsx,.xls,.csv'
+              : mode === 'file'
+                ? '.recipe'
+                : // No HEIC: iOS converts photos to JPEG when HEIC isn't accepted,
+                  // and the server's image library can't decode HEIC.
+                  'image/jpeg,image/png,image/gif,image/webp'
+          }
+          multiple={mode !== 'spreadsheet'}
+          title={
+            mode === 'spreadsheet'
+              ? 'Upload your filled-in template'
+              : mode === 'file'
+                ? 'Add .recipe files'
+                : 'Add recipe images'
+          }
         />
+
+        {reconciliation.dialogProps && (
+          <ReconcileIngredientsDialog {...reconciliation.dialogProps} />
+        )}
     </>
   );
 

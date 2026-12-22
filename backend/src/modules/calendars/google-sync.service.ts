@@ -2,10 +2,12 @@ import { google, calendar_v3 } from 'googleapis';
 import { OAuth2Client } from 'google-auth-library';
 import { db } from '../../config/database.js';
 import { calendars, calendarEvents } from '../../db/schema/index.js';
+import type { Calendar } from '../../db/schema/index.js';
 import { eq, and } from 'drizzle-orm';
 import { config } from '../../config/index.js';
 import { encrypt, decrypt } from '../../lib/crypto.js';
 import { logger } from '../../lib/logger.js';
+import { syncedEventUnchanged, missingEventInsideWindow } from './sync-reconcile.js';
 
 const SCOPES = [
   'https://www.googleapis.com/auth/calendar.readonly',
@@ -66,6 +68,25 @@ export interface GoogleCalendarInfo {
   description?: string;
   backgroundColor?: string;
   primary?: boolean;
+  // Google's own permission for this calendar under the connecting user's
+  // account: 'owner' | 'writer' | 'reader' | 'freeBusyReader'. Carried
+  // through so the picker (and, more importantly, /sync/google/complete) can
+  // tell a calendar the household actually owns or can edit apart from one
+  // they can only read — a partner's shared calendar, Holidays, a school
+  // calendar. Previously fetched and silently discarded here, which is how
+  // the unlock in phase 2 task 5 could otherwise make a read-only shared
+  // calendar look connectable and writable.
+  accessRole?: string;
+}
+
+/** Google roles that this app is willing to push local edits to. Reader and
+ * freeBusyReader are exactly the roles Google itself won't accept a write
+ * against — pushing to one of those doesn't fail occasionally, it fails
+ * forever, on every item, on every sweep. */
+const WRITABLE_GOOGLE_ACCESS_ROLES = new Set(['owner', 'writer']);
+
+export function isWritableGoogleAccessRole(accessRole: string | undefined): boolean {
+  return accessRole !== undefined && WRITABLE_GOOGLE_ACCESS_ROLES.has(accessRole);
 }
 
 export async function listGoogleCalendars(
@@ -83,7 +104,30 @@ export async function listGoogleCalendars(
     description: cal.description || undefined,
     backgroundColor: cal.backgroundColor || undefined,
     primary: cal.primary || false,
+    accessRole: cal.accessRole || undefined,
   }));
+}
+
+/**
+ * Re-reads a single calendar's access role directly from Google, rather than
+ * trusting anything the client sent. /sync/google/complete's request body is
+ * just `{ googleCalendarId }` with no re-validation against the token — a
+ * client-side-only "hide read-only calendars in the picker" filter would be
+ * cosmetic, not a guarantee. calendarList.get() only ever returns an entry
+ * the authenticated user already has in their own calendar list, so this
+ * can't be pointed at an arbitrary calendar the token holder has no
+ * relationship to.
+ */
+export async function getGoogleCalendarAccessRole(
+  accessToken: string,
+  googleCalendarId: string
+): Promise<string | undefined> {
+  const oauth2Client = createOAuth2Client();
+  oauth2Client.setCredentials({ access_token: accessToken });
+
+  const calendar = google.calendar({ version: 'v3', auth: oauth2Client });
+  const response = await calendar.calendarList.get({ calendarId: googleCalendarId });
+  return response.data.accessRole || undefined;
 }
 
 export interface GoogleCalendarEvent {
@@ -95,6 +139,10 @@ export interface GoogleCalendarEvent {
   end: { dateTime?: string; date?: string; timeZone?: string };
   recurrence?: string[];
   status?: string;
+  // Google's own "last modified" stamp for this event, RFC3339. Stored in
+  // calendar_events.remote_updated so the pull can tell an echo of our own
+  // push apart from a genuine remote change.
+  updated?: string;
   // For exception instances
   recurringEventId?: string;
   originalStartTime?: { dateTime?: string; date?: string; timeZone?: string };
@@ -144,6 +192,7 @@ export async function fetchGoogleEvents(
           end: event.end as GoogleCalendarEvent['end'],
           recurrence: event.recurrence || undefined,
           status: event.status || undefined,
+          updated: event.updated || undefined,
           recurringEventId: event.recurringEventId || undefined,
           originalStartTime: event.originalStartTime as GoogleCalendarEvent['originalStartTime'],
         });
@@ -154,6 +203,71 @@ export async function fetchGoogleEvents(
   } while (pageToken);
 
   return events;
+}
+
+// Raw-error fallback cap. This text can end up unmediated in a text column
+// and a websocket payload. Every renderer of calendar.syncError splits on
+// `|count:` before display, but the half before that split is still this
+// raw text with no length limit of its own, so an unrecognised, non-Error,
+// non-string throw gets a bounded slice rather than an arbitrarily large
+// JSON blob.
+const MAX_RAW_ERROR_LENGTH = 500;
+
+/**
+ * Render whatever was thrown as a string, for the cases describeGoogleSyncError
+ * doesn't recognise. `JSON.stringify` is typed as always returning `string`,
+ * but it actually returns the *value* `undefined` for `undefined` input and
+ * throws on a circular structure or a BigInt — either would otherwise violate
+ * this module's `: string` contract silently, since TypeScript doesn't check
+ * JSON.stringify's real runtime behaviour against its declared type.
+ */
+function stringifyUnknownError(err: unknown): string {
+  let json: unknown;
+  try {
+    json = JSON.stringify(err);
+  } catch {
+    json = undefined;
+  }
+
+  if (typeof json !== 'string') {
+    return 'An unrecognised Google Calendar sync error occurred.';
+  }
+
+  return json.length > MAX_RAW_ERROR_LENGTH
+    ? `${json.slice(0, MAX_RAW_ERROR_LENGTH)}… (truncated)`
+    : json;
+}
+
+/**
+ * Turn a Google API failure into something a household can act on.
+ *
+ * The case worth special-casing is `invalid_grant`. A Google Cloud project
+ * whose consent screen is still on the "Testing" publishing status expires
+ * every refresh token seven days after consent, so a calendar that connected
+ * fine simply stops a week later. The API error says nothing about why, and
+ * the household has no reason to connect the two events.
+ */
+export function describeGoogleSyncError(err: unknown): string {
+  const raw =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'string'
+        ? err
+        : stringifyUnknownError(err);
+
+  const code =
+    (err as { response?: { data?: { error?: string } } })?.response?.data?.error ?? raw;
+
+  if (typeof code === 'string' && code.includes('invalid_grant')) {
+    return (
+      'Google rejected the saved credentials (invalid_grant). This usually means ' +
+      'the Google Cloud project is still on the "Testing" publishing status, which ' +
+      'expires access seven days after you connect. In the Google Cloud console, ' +
+      'set the consent screen to "In production", then reconnect the calendar in Basis.'
+    );
+  }
+
+  return raw;
 }
 
 export async function syncCalendarFromGoogle(
@@ -214,11 +328,11 @@ export async function syncCalendarFromGoogle(
       await db
         .update(calendars)
         .set({
-          syncError: 'Authentication expired. Please reconnect your Google account.',
+          syncError: describeGoogleSyncError(error),
           updatedAt: new Date(),
         })
         .where(eq(calendars.id, calendarId));
-      throw new Error('Failed to refresh access token');
+      throw error;
     }
   }
 
@@ -303,22 +417,33 @@ export async function syncCalendarFromGoogle(
       recurrenceRule,
       recurrenceStatus: recurrenceRule ? 'master' as const : null,
       externalId: googleEvent.id,
-      updatedAt: new Date(),
+      remoteUpdated: googleEvent.updated ? new Date(googleEvent.updated) : null,
     };
 
     if (existing) {
-      // Update existing event
-      await db
-        .update(calendarEvents)
-        .set(eventData)
-        .where(eq(calendarEvents.id, existing.id));
       externalIdToDbId[googleEvent.id] = existing.id;
-      updated++;
+      // Skip no-op writes: rewriting unchanged rows churns revisions/ETags
+      // and appends calendar_changes journal rows on every hourly sync.
+      if (!syncedEventUnchanged(existing, eventData)) {
+        // Deliberately not setting updatedAt here: `.set(eventData)` leaves
+        // it at whatever the last local edit set, which is what the
+        // outbound sweep's `updated_at > remote_updated` dirty check needs.
+        await db
+          .update(calendarEvents)
+          .set(eventData)
+          .where(eq(calendarEvents.id, existing.id));
+        updated++;
+      }
     } else {
       // Create new event
       const [inserted] = await db.insert(calendarEvents).values({
         calendarId,
         ...eventData,
+        // Pin updatedAt to the provider's timestamp on insert. Left to
+        // default to now(), a freshly pulled event would satisfy
+        // `updated_at > remote_updated` and be pushed straight back to
+        // Google on the next outbound sweep.
+        updatedAt: eventData.remoteUpdated ?? new Date(),
       }).returning();
       externalIdToDbId[googleEvent.id] = inserted.id;
       created++;
@@ -375,29 +500,42 @@ export async function syncCalendarFromGoogle(
       originalStartTime,
       recurrenceStatus: isCancelled ? 'cancelled' as const : 'exception' as const,
       externalId: googleEvent.id,
-      updatedAt: new Date(),
+      remoteUpdated: googleEvent.updated ? new Date(googleEvent.updated) : null,
     };
 
     if (existing) {
-      // Update existing exception
-      await db
-        .update(calendarEvents)
-        .set(eventData)
-        .where(eq(calendarEvents.id, existing.id));
-      updated++;
+      if (!syncedEventUnchanged(existing, eventData)) {
+        // See the master-event branch above: `.set(eventData)` deliberately
+        // leaves updatedAt untouched.
+        await db
+          .update(calendarEvents)
+          .set(eventData)
+          .where(eq(calendarEvents.id, existing.id));
+        updated++;
+      }
     } else {
       // Create new exception
       await db.insert(calendarEvents).values({
         calendarId,
         ...eventData,
+        // Pin updatedAt to the provider's timestamp on insert — see the
+        // master-event branch above for why.
+        updatedAt: eventData.remoteUpdated ?? new Date(),
       });
       created++;
     }
   }
 
-  // Delete events that no longer exist in Google
+  // Delete events the provider no longer has — but ONLY inside the fetched
+  // window. We only asked for a window of events, so absence outside it means
+  // nothing; deleting on absence purged all synced history older than the
+  // window on every run.
   for (const existing of existingEvents) {
-    if (existing.externalId && !googleEventIds.has(existing.externalId)) {
+    if (
+      existing.externalId &&
+      !googleEventIds.has(existing.externalId) &&
+      missingEventInsideWindow(existing, threeMonthsAgo, oneYearFromNow)
+    ) {
       await db.delete(calendarEvents).where(eq(calendarEvents.id, existing.id));
       deleted++;
     }
@@ -418,6 +556,108 @@ export async function syncCalendarFromGoogle(
   return { created, updated, deleted };
 }
 
+/**
+ * Decrypt a calendar's stored Google credentials and return an access token
+ * good enough to call the API right now, refreshing (and re-persisting) it
+ * first if it's within a minute of expiring.
+ *
+ * Mirrors the refresh logic inlined in syncCalendarFromGoogle above — kept
+ * separate rather than factored into a shared call site there, so this
+ * addition can't change behaviour on the pull path that basis#101's 49
+ * production pulls already verified.
+ *
+ * Throws on a credentials blob that won't decrypt or parse. Callers that
+ * want "bad credentials" to degrade one item at a time instead of failing
+ * outright (the outbound sweep) should catch this themselves.
+ */
+export async function getValidAccessToken(calendar: Calendar): Promise<string> {
+  if (!calendar.syncCredentials) {
+    throw new Error('Calendar has no sync credentials');
+  }
+
+  let credentials: { access_token: string; refresh_token: string; expiry_date: number };
+  try {
+    credentials = JSON.parse(decrypt(calendar.syncCredentials));
+  } catch {
+    throw new Error('Failed to decrypt sync credentials');
+  }
+
+  if (credentials.expiry_date >= Date.now() + 60000) {
+    return credentials.access_token;
+  }
+
+  const oauth2Client = createOAuth2Client();
+  const newTokens = await refreshTokens(oauth2Client, credentials.refresh_token);
+
+  const updatedCredentials = encrypt(
+    JSON.stringify({
+      ...credentials,
+      access_token: newTokens.access_token,
+      expiry_date: newTokens.expiry_date,
+    })
+  );
+
+  await db
+    .update(calendars)
+    .set({ syncCredentials: updatedCredentials })
+    .where(eq(calendars.id, calendar.id));
+
+  return newTokens.access_token;
+}
+
+/** What every write handler below hands back — enough to stamp external_id
+ * and remote_updated without a second round-trip. */
+export interface GoogleEventWriteResult {
+  id: string;
+  updated: string | null;
+}
+
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+
+/** True at exactly UTC midnight — the one timestamp shape a Basis-authored
+ * all-day event can never produce (see below) and every Google-pulled
+ * all-day boundary always does. */
+function isUtcMidnight(date: Date): boolean {
+  return (
+    date.getUTCHours() === 0 &&
+    date.getUTCMinutes() === 0 &&
+    date.getUTCSeconds() === 0 &&
+    date.getUTCMilliseconds() === 0
+  );
+}
+
+/**
+ * A `calendarEvents` row can hold an all-day end in either of two shapes,
+ * and this is the one place that has to tell them apart before sending a
+ * `date` to Google.
+ *
+ * - Google-pulled: the sync pull (see the master-event loop above) stores
+ *   `googleEvent.end.date` verbatim. Google's `end.date` is EXCLUSIVE (RFC
+ *   5545/Google Calendar API: the day after the last actual day), and a
+ *   date-only string always parses as UTC midnight, so this shape is always
+ *   `00:00:00.000Z`.
+ * - Basis-authored: `EventForm.handleFormSubmit` (frontend/src/components/
+ *   calendar/EventForm.tsx) stores a one-day all-day event as noon-to-noon
+ *   on the same date and a multi-day one as noon-to-noon on its *last*
+ *   actual day — an INCLUSIVE end, deliberately at noon rather than
+ *   midnight ("to avoid timezone boundary issues... which shifts to the
+ *   previous day for negative UTC offsets"). That deliberate choice is what
+ *   makes this shape distinguishable: it is never UTC midnight in any
+ *   timezone this app is realistically deployed in (it would take a server
+ *   running at a UTC+/-12 offset to collide, which is the same unresolved-
+ *   timezone territory the recurring-create guard below is still guarding).
+ *
+ * So: an end already sitting at UTC midnight is treated as already-exclusive
+ * and passed through; anything else is treated as an inclusive last-day and
+ * pushed out by one day to become exclusive. A row can only be one shape or
+ * the other — both start and end of a given row are written by the same
+ * code path — so checking the end alone is enough.
+ */
+function toGoogleAllDayEndDate(end: Date): string {
+  const exclusiveEnd = isUtcMidnight(end) ? end : new Date(end.getTime() + ONE_DAY_MS);
+  return exclusiveEnd.toISOString().split('T')[0];
+}
+
 export async function createGoogleEvent(
   accessToken: string,
   googleCalendarId: string,
@@ -430,7 +670,7 @@ export async function createGoogleEvent(
     allDay: boolean;
     recurrence?: string;
   }
-): Promise<string> {
+): Promise<GoogleEventWriteResult> {
   const oauth2Client = createOAuth2Client();
   oauth2Client.setCredentials({ access_token: accessToken });
 
@@ -444,7 +684,7 @@ export async function createGoogleEvent(
       ? { date: event.start.toISOString().split('T')[0] }
       : { dateTime: event.start.toISOString() },
     end: event.allDay
-      ? { date: event.end.toISOString().split('T')[0] }
+      ? { date: toGoogleAllDayEndDate(event.end) }
       : { dateTime: event.end.toISOString() },
   };
 
@@ -457,7 +697,7 @@ export async function createGoogleEvent(
     requestBody: eventBody,
   });
 
-  return response.data.id!;
+  return { id: response.data.id!, updated: response.data.updated ?? null };
 }
 
 export async function updateGoogleEvent(
@@ -473,7 +713,7 @@ export async function updateGoogleEvent(
     allDay?: boolean;
     recurrence?: string;
   }
-): Promise<void> {
+): Promise<GoogleEventWriteResult> {
   const oauth2Client = createOAuth2Client();
   oauth2Client.setCredentials({ access_token: accessToken });
 
@@ -490,7 +730,7 @@ export async function updateGoogleEvent(
       ? { date: event.start.toISOString().split('T')[0] }
       : { dateTime: event.start.toISOString() };
     eventBody.end = event.allDay
-      ? { date: event.end.toISOString().split('T')[0] }
+      ? { date: toGoogleAllDayEndDate(event.end) }
       : { dateTime: event.end.toISOString() };
   }
 
@@ -498,11 +738,13 @@ export async function updateGoogleEvent(
     eventBody.recurrence = event.recurrence ? [`RRULE:${event.recurrence}`] : [];
   }
 
-  await calendar.events.patch({
+  const response = await calendar.events.patch({
     calendarId: googleCalendarId,
     eventId: googleEventId,
     requestBody: eventBody,
   });
+
+  return { id: response.data.id!, updated: response.data.updated ?? null };
 }
 
 export async function deleteGoogleEvent(

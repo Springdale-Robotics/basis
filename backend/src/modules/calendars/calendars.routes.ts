@@ -28,6 +28,7 @@ import {
   truncateRRule,
   parseInstanceId,
   isRecurringMaster,
+  isException,
 } from './recurrence.service.js';
 
 const createCalendarSchema = z.object({
@@ -128,6 +129,32 @@ const dateRangeQuery = z.object({
   end: z.coerce.date().optional(),
   expandRecurring: z.coerce.boolean().optional().default(true),
 });
+
+// A single-occurrence edit or cancellation of a recurring master doesn't
+// create an exception row — it adds an EXDATE to the master itself (or, on
+// the update path, upserts an exception row that is fine on its own but
+// leaves the master's EXDATE state the outbound sweep would need to touch).
+// Either way, the row reaching the outbound sweep is a 'master' carrying
+// EXDATE/RDATE state that createGoogleEvent/updateGoogleEvent cannot express
+// without wiping whatever exclusions Google already has for that series
+// (see calendar-outbound.worker.ts's hasUnpushableRecurrenceEdits). That
+// sweep guard stops the destructive push, but on its own it just leaves the
+// edit sitting locally, silently diverged from every device reading Google.
+//
+// Per-occurrence editing of a synced series is out of scope (spec: "masters
+// go out; editing a single occurrence of a synced series is v2"), so refuse
+// it here, at the point of action, rather than accept it and let it rot
+// undelivered. A non-synced (local) calendar is unaffected — this only
+// triggers on `calendar.isSynced`, not `isReadOnly`, so it keeps refusing
+// once a later task allows synced calendars to accept whole-series writes.
+function assertSingleOccurrenceEditable(calendar: { isSynced: boolean }): void {
+  if (calendar.isSynced) {
+    throw Errors.forbidden(
+      "A single occurrence of a repeating event can't be changed yet on a calendar synced with an external provider. " +
+        'Edit or delete the whole series instead, or disconnect the calendar.'
+    );
+  }
+}
 
 export async function calendarsRoutes(app: FastifyInstance): Promise<void> {
   // List calendars
@@ -324,6 +351,13 @@ export async function calendarsRoutes(app: FastifyInstance): Promise<void> {
         });
       }
 
+      // Recurrence expands in the calendar's timezone
+      const calendarRow = await db.query.calendars.findFirst({
+        where: eq(calendars.id, request.params.calendarId),
+        columns: { timezone: true },
+      });
+      const calendarTz = calendarRow?.timezone ?? 'UTC';
+
       // Expand recurring events
       const expandedEvents: any[] = [];
 
@@ -333,7 +367,7 @@ export async function calendarsRoutes(app: FastifyInstance): Promise<void> {
           const eventExceptions = exceptions.filter(ex => ex.recurringEventId === event.id);
 
           // Expand recurrence
-          const instances = expandRecurrence(event, start, end, eventExceptions);
+          const instances = expandRecurrence(event, start, end, eventExceptions, calendarTz);
 
           for (const instance of instances) {
             if (instance.isCancelled) {
@@ -531,7 +565,7 @@ export async function calendarsRoutes(app: FastifyInstance): Promise<void> {
 
       // Get the event (or master event if virtual instance)
       const eventId = instanceInfo ? instanceInfo.masterId : request.params.id;
-      const event = await db.query.calendarEvents.findFirst({
+      let event = await db.query.calendarEvents.findFirst({
         where: and(
           eq(calendarEvents.id, eventId),
           eq(calendarEvents.calendarId, request.params.calendarId)
@@ -542,38 +576,86 @@ export async function calendarsRoutes(app: FastifyInstance): Promise<void> {
         throw Errors.notFound('Event');
       }
 
+      // A previously-modified occurrence is its own row (an exception). Scope
+      // operations must anchor to the MASTER series — treating the exception
+      // row as a standalone event made "edit all" edit one occurrence.
+      let existingException: typeof event | null = null;
+      if (event.recurringEventId && isException(event)) {
+        const master = await db.query.calendarEvents.findFirst({
+          where: and(
+            eq(calendarEvents.id, event.recurringEventId),
+            eq(calendarEvents.calendarId, request.params.calendarId)
+          ),
+        });
+        if (master) {
+          existingException = event;
+          event = master;
+        }
+      }
+
       // Handle recurring event updates based on scope
       if (event.recurrenceRule && isRecurringMaster(event)) {
-        const effectiveScope = scope || 'all';
-        const instanceDate = instanceInfo
-          ? new Date(instanceInfo.timestamp)
-          : originalStartTime || new Date(event.startTime);
+        const effectiveScope = scope || (existingException ? 'single' : 'all');
+        const instanceDate = existingException?.originalStartTime
+          ? new Date(existingException.originalStartTime)
+          : instanceInfo
+            ? new Date(instanceInfo.timestamp)
+            : originalStartTime || new Date(event.startTime);
 
         if (effectiveScope === 'single') {
-          // Create an exception for this single instance
-          const [exception] = await db
-            .insert(calendarEvents)
-            .values({
-              calendarId: event.calendarId,
-              createdById: request.user!.id,
-              title: updateData.title || event.title,
-              description: updateData.description !== undefined ? updateData.description : event.description,
-              location: updateData.location !== undefined ? updateData.location : event.location,
-              startTime: updateData.startTime || instanceDate,
-              endTime: updateData.endTime || new Date(instanceDate.getTime() + (new Date(event.endTime).getTime() - new Date(event.startTime).getTime())),
-              allDay: updateData.allDay !== undefined ? updateData.allDay : event.allDay,
-              color: updateData.color !== undefined ? updateData.color : event.color,
-              recurringEventId: event.id,
-              originalStartTime: instanceDate,
-              recurrenceStatus: 'exception',
-            })
-            .returning();
+          assertSingleOccurrenceEditable(calendar);
+
+          // Upsert the exception for this instance: editing (or dragging) an
+          // already-modified occurrence updates its row instead of erroring
+          // on a duplicate insert.
+          const target =
+            existingException ??
+            (await db.query.calendarEvents.findFirst({
+              where: and(
+                eq(calendarEvents.recurringEventId, event.id),
+                eq(calendarEvents.originalStartTime, instanceDate)
+              ),
+            })) ??
+            null;
+
+          const exceptionValues = {
+            title: updateData.title || (target ?? event).title,
+            description: updateData.description !== undefined ? updateData.description : (target ?? event).description,
+            location: updateData.location !== undefined ? updateData.location : (target ?? event).location,
+            startTime: updateData.startTime || (target ? new Date(target.startTime) : instanceDate),
+            endTime: updateData.endTime || (target
+              ? new Date(target.endTime)
+              : new Date(instanceDate.getTime() + (new Date(event.endTime).getTime() - new Date(event.startTime).getTime()))),
+            allDay: updateData.allDay !== undefined ? updateData.allDay : (target ?? event).allDay,
+            color: updateData.color !== undefined ? updateData.color : (target ?? event).color,
+          };
+
+          let exception;
+          if (target) {
+            [exception] = await db
+              .update(calendarEvents)
+              .set({ ...exceptionValues, recurrenceStatus: 'exception', updatedAt: new Date() })
+              .where(eq(calendarEvents.id, target.id))
+              .returning();
+          } else {
+            [exception] = await db
+              .insert(calendarEvents)
+              .values({
+                calendarId: event.calendarId,
+                createdById: request.user!.id,
+                ...exceptionValues,
+                recurringEventId: event.id,
+                originalStartTime: instanceDate,
+                recurrenceStatus: 'exception',
+              })
+              .returning();
+          }
 
           // Emit WebSocket event
           emitCalendarEvent(request.user!.householdId, {
             eventId: exception.id,
             calendarId: exception.calendarId,
-            action: 'created',
+            action: target ? 'updated' : 'created',
             event: exception as Record<string, unknown>,
           });
 
@@ -696,7 +778,7 @@ export async function calendarsRoutes(app: FastifyInstance): Promise<void> {
 
       // Get the event (or master event if virtual instance)
       const eventId = instanceInfo ? instanceInfo.masterId : request.params.id;
-      const event = await db.query.calendarEvents.findFirst({
+      let event = await db.query.calendarEvents.findFirst({
         where: and(
           eq(calendarEvents.id, eventId),
           eq(calendarEvents.calendarId, request.params.calendarId)
@@ -707,14 +789,36 @@ export async function calendarsRoutes(app: FastifyInstance): Promise<void> {
         throw Errors.notFound('Event');
       }
 
+      // Anchor exception rows to their master (see PATCH above). Deleting a
+      // modified occurrence with scope 'single' must also EXDATE the master —
+      // deleting just the exception row made the occurrence reappear at its
+      // original time — and 'all'/'following' must act on the whole series.
+      let existingException: typeof event | null = null;
+      if (event.recurringEventId && isException(event)) {
+        const master = await db.query.calendarEvents.findFirst({
+          where: and(
+            eq(calendarEvents.id, event.recurringEventId),
+            eq(calendarEvents.calendarId, request.params.calendarId)
+          ),
+        });
+        if (master) {
+          existingException = event;
+          event = master;
+        }
+      }
+
       // Handle recurring event deletions based on scope
       if (event.recurrenceRule && isRecurringMaster(event)) {
-        const effectiveScope = scope || 'all';
-        const instanceDate = instanceInfo
-          ? new Date(instanceInfo.timestamp)
-          : originalStartTime || new Date(event.startTime);
+        const effectiveScope = scope || (existingException ? 'single' : 'all');
+        const instanceDate = existingException?.originalStartTime
+          ? new Date(existingException.originalStartTime)
+          : instanceInfo
+            ? new Date(instanceInfo.timestamp)
+            : originalStartTime || new Date(event.startTime);
 
         if (effectiveScope === 'single') {
+          assertSingleOccurrenceEditable(calendar);
+
           // Add EXDATE to exclude this single instance
           const newExDates = addExDate(event.recurrenceExDates, instanceDate);
 
@@ -841,7 +945,18 @@ export async function calendarsRoutes(app: FastifyInstance): Promise<void> {
         throw Errors.validation('Event is not a recurring master event');
       }
 
-      // Check if exception already exists for this instance
+      // A fourth single-occurrence write path beyond the three named in the
+      // 2026-08-31 amendment, found while implementing it: this is what the
+      // frontend's drag-to-reschedule and "cancel just this one" actions
+      // actually call (see CalendarPage.tsx). It creates/updates an
+      // exception row exactly like PATCH .../events/:id?scope=single, so it
+      // carries the identical risk — an exception row on a synced calendar's
+      // master that isPushableCreate/isPushableUpdate will skip forever,
+      // with nothing telling the household. Guarded for the same reason.
+      assertSingleOccurrenceEditable(calendar);
+
+      // Upsert: dragging or re-modifying an occurrence that already has an
+      // exception row must update it, not 409.
       const existingException = await db.query.calendarEvents.findFirst({
         where: and(
           eq(calendarEvents.recurringEventId, masterEvent.id),
@@ -849,35 +964,46 @@ export async function calendarsRoutes(app: FastifyInstance): Promise<void> {
         ),
       });
 
-      if (existingException) {
-        throw Errors.conflict('Exception already exists for this instance');
-      }
-
-      // Create the exception
       const duration = new Date(masterEvent.endTime).getTime() - new Date(masterEvent.startTime).getTime();
-      const [exception] = await db
-        .insert(calendarEvents)
-        .values({
-          calendarId: masterEvent.calendarId,
-          createdById: request.user!.id,
-          title: input.title || masterEvent.title,
-          description: input.description !== undefined ? input.description : masterEvent.description,
-          location: input.location !== undefined ? input.location : masterEvent.location,
-          startTime: input.startTime || input.originalStartTime,
-          endTime: input.endTime || new Date(input.originalStartTime.getTime() + duration),
-          allDay: input.allDay !== undefined ? input.allDay : masterEvent.allDay,
-          color: input.color !== undefined ? input.color : masterEvent.color,
-          recurringEventId: masterEvent.id,
-          originalStartTime: input.originalStartTime,
-          recurrenceStatus: input.cancelled ? 'cancelled' : 'exception',
-        })
-        .returning();
+      const base = existingException ?? masterEvent;
+      const exceptionValues = {
+        title: input.title || base.title,
+        description: input.description !== undefined ? input.description : base.description,
+        location: input.location !== undefined ? input.location : base.location,
+        startTime: input.startTime || (existingException ? new Date(existingException.startTime) : input.originalStartTime),
+        endTime: input.endTime || (existingException
+          ? new Date(existingException.endTime)
+          : new Date(input.originalStartTime.getTime() + duration)),
+        allDay: input.allDay !== undefined ? input.allDay : base.allDay,
+        color: input.color !== undefined ? input.color : base.color,
+        recurrenceStatus: (input.cancelled ? 'cancelled' : 'exception') as 'cancelled' | 'exception',
+      };
+
+      let exception;
+      if (existingException) {
+        [exception] = await db
+          .update(calendarEvents)
+          .set({ ...exceptionValues, updatedAt: new Date() })
+          .where(eq(calendarEvents.id, existingException.id))
+          .returning();
+      } else {
+        [exception] = await db
+          .insert(calendarEvents)
+          .values({
+            calendarId: masterEvent.calendarId,
+            createdById: request.user!.id,
+            ...exceptionValues,
+            recurringEventId: masterEvent.id,
+            originalStartTime: input.originalStartTime,
+          })
+          .returning();
+      }
 
       // Emit WebSocket event
       emitCalendarEvent(request.user!.householdId, {
         eventId: exception.id,
         calendarId: exception.calendarId,
-        action: 'created',
+        action: existingException ? 'updated' : 'created',
         event: exception as Record<string, unknown>,
       });
 
@@ -922,6 +1048,8 @@ export async function calendarsRoutes(app: FastifyInstance): Promise<void> {
         throw Errors.validation('Event is not a recurring master event');
       }
 
+      assertSingleOccurrenceEditable(calendar);
+
       const instanceDate = new Date(request.params.originalStartTime);
 
       // Add EXDATE to exclude this instance
@@ -964,13 +1092,14 @@ export async function calendarsRoutes(app: FastifyInstance): Promise<void> {
     async (request) => {
       const { start, end, expandRecurring } = dateRangeQuery.parse(request.query);
 
-      // Get all calendar IDs for household
+      // Get all calendar IDs for household (timezone anchors recurrence expansion)
       const householdCalendars = await db.query.calendars.findMany({
         where: eq(calendars.householdId, request.user!.householdId),
-        columns: { id: true },
+        columns: { id: true, timezone: true },
       });
 
       const calendarIds = householdCalendars.map((c) => c.id);
+      const timezoneByCalendar = new Map(householdCalendars.map((c) => [c.id, c.timezone]));
 
       if (calendarIds.length === 0) {
         return { success: true, data: { events: [] } };
@@ -1037,8 +1166,14 @@ export async function calendarsRoutes(app: FastifyInstance): Promise<void> {
           // Get exceptions for this master event
           const eventExceptions = exceptions.filter(ex => ex.recurringEventId === event.id);
 
-          // Expand recurrence
-          const instances = expandRecurrence(event, start, end, eventExceptions);
+          // Expand recurrence in the calendar's timezone
+          const instances = expandRecurrence(
+            event,
+            start,
+            end,
+            eventExceptions,
+            timezoneByCalendar.get(event.calendarId) ?? 'UTC'
+          );
 
           for (const instance of instances) {
             if (instance.isCancelled) {

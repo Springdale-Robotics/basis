@@ -12,6 +12,7 @@ import { resolve as resolvePath, sep } from 'path';
 import { existsSync } from 'fs';
 
 import { config, isDev } from './config/index.js';
+import { beginRequestDbContext } from './config/database.js';
 import { logger } from './lib/logger.js';
 import { requestIdMiddleware } from './middleware/request-id.middleware.js';
 import { csrfMiddleware, issueCsrfToken } from './middleware/csrf.middleware.js';
@@ -29,6 +30,7 @@ import { calendarPublicRoutes } from './modules/calendars/public.routes.js';
 import { calendarAccessRoutes } from './modules/calendars/access.routes.js';
 import { recipesRoutes } from './modules/recipes/recipes.routes.js';
 import { inventoryRoutes } from './modules/inventory/inventory.routes.js';
+import receiptsRoutes from './modules/receipts/receipts.routes.js';
 import { tasksRoutes } from './modules/tasks/tasks.routes.js';
 import { filesRoutes } from './modules/files/files.routes.js';
 import { listsRoutes } from './modules/lists/lists.routes.js';
@@ -47,6 +49,7 @@ import { appPasswordsRoutes } from './modules/app-passwords/app-passwords.routes
 import { caldavRoutes, caldavWellKnownRoutes, caldavRootProbeRoutes } from './modules/caldav/caldav.routes.js';
 import { connectRoutes, connectDownloadRoutes } from './modules/connect/connect.routes.js';
 import { installRoutes } from './modules/install/install.routes.js';
+import { llmRoutes } from './modules/llm/llm.routes.js';
 import { systemRoutes } from './modules/system/system.routes.js';
 import { systemBackupRoutes } from './modules/system/system-backup.routes.js';
 import { bugReportsRoutes } from './modules/bug-reports/bug-reports.routes.js';
@@ -96,6 +99,17 @@ export async function buildApp(): Promise<FastifyInstance> {
             'connect-src': ["'self'", 'https://cloudflareinsights.com'],
           },
         },
+    // Pinned, not left to the default. The Google Calendar OAuth relay at
+    // connect.home-basis.com relies on this box's address never reaching the
+    // cloud host — it travels only in a URL fragment, which browsers never
+    // send as a Referer, PROVIDED no Referer is sent at all. @fastify/helmet
+    // already defaults here, but that default is exactly the kind of thing
+    // that changes across a major version; if it ever became
+    // 'strict-origin-when-cross-origin', the HTTP→HTTPS navigation to the
+    // relay would leak this box's LAN address to Cloudflare/DNS as a plain
+    // Referer header (HTTP→HTTPS is an upgrade, not a downgrade, so the
+    // origin IS sent). Do not relax this.
+    referrerPolicy: { policy: 'no-referrer' },
   });
 
   // CORS for API routes. strictPreflight: false lets non-browser OPTIONS
@@ -163,10 +177,18 @@ export async function buildApp(): Promise<FastifyInstance> {
     const { method, url } = request;
     const statusCode = reply.statusCode;
 
+    // Log the path only, never the query string. Query params can carry
+    // secrets — the clearest case is the Google Calendar OAuth callback
+    // (`?code=...&state=...`), but this is a general rule, not a special
+    // case for that route: any route could end up putting a secret in a
+    // query parameter later, and info-level request logs are not where it
+    // should land.
+    const path = url.split('?')[0];
+
     logger.info({
       requestId: request.requestId,
       method,
-      url,
+      url: path,
       statusCode,
       duration: `${duration.toFixed(2)}ms`,
     });
@@ -199,9 +221,29 @@ export async function buildApp(): Promise<FastifyInstance> {
     });
     await apiScope.register(fastifyCompress);
 
+    // Establish the per-request DB context holder as early as possible. Must be
+    // an onRequest hook so the AsyncLocalStorage store propagates to the
+    // handler; auth fills in the RLS-scoped connection once it knows the
+    // household. Until then (and for unauthenticated routes) db uses the base
+    // handle. See config/database.ts.
+    apiScope.addHook('onRequest', async () => {
+      beginRequestDbContext();
+    });
+
     // CSRF: seed a token cookie on safe requests, enforce the double-submit
     // header on state-changing ones. Scoped to the browser API only.
     apiScope.addHook('onRequest', csrfMiddleware);
+
+    // Release the request's RLS-scoped DB connection (reserved when auth
+    // resolved the household). onResponse fires at the end of every request —
+    // success or error — so the reserved connection is always returned to the
+    // pool with its role/GUC reset.
+    apiScope.addHook('onResponse', async (request) => {
+      if (request.rlsRelease) {
+        await request.rlsRelease();
+        request.rlsRelease = undefined;
+      }
+    });
 
     // Bootstrap endpoint so the SPA can obtain a token before its first
     // mutation (and refresh it after a 403). Also sets the cookie.
@@ -222,6 +264,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     await apiScope.register(calendarAccessRoutes, { prefix: '/api/v1/calendars' });
     await apiScope.register(recipesRoutes, { prefix: '/api/v1/recipes' });
     await apiScope.register(inventoryRoutes, { prefix: '/api/v1/inventory' });
+    await apiScope.register(receiptsRoutes, { prefix: '/api/v1/receipts' });
     await apiScope.register(tasksRoutes, { prefix: '/api/v1/tasks' });
     await apiScope.register(filesRoutes, { prefix: '/api/v1/files' });
     await apiScope.register(listsRoutes, { prefix: '/api/v1/lists' });
@@ -238,6 +281,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     await apiScope.register(connectRoutes, { prefix: '/api/v1/users/me/connect' });
     await apiScope.register(connectDownloadRoutes, { prefix: '/api/v1/connect' });
     await apiScope.register(installRoutes, { prefix: '/api/v1/install' });
+    await apiScope.register(llmRoutes, { prefix: '/api/v1/llm' });
     await apiScope.register(systemRoutes, { prefix: '/api/v1/system' });
     await apiScope.register(systemBackupRoutes, { prefix: '/api/v1/system/backups' });
     await apiScope.register(bugReportsRoutes, { prefix: '/api/v1/bug-reports' });

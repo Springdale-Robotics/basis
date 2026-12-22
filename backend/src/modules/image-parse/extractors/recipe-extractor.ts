@@ -1,5 +1,12 @@
 import type { ParsedRecipeContent, ParsedRecipeIngredient } from '../../../db/schema/image-parse.js';
 import { logger } from '../../../lib/logger.js';
+import {
+  INGREDIENTS_HEADER,
+  INSTRUCTIONS_HEADER,
+  classifyRecipeLine,
+  splitIntoSteps,
+  stripDecoration,
+} from '../../recipes/recipe-line-classifier.js';
 
 interface RawRecipeData {
   title?: string;
@@ -156,7 +163,6 @@ export function parseRecipeFromText(rawText: string): ParsedRecipeContent {
   // First pass: try structured parsing with section headers
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
-    const lowerLine = line.toLowerCase();
 
     // Skip empty lines
     if (!line) continue;
@@ -166,19 +172,18 @@ export function parseRecipeFromText(rawText: string): ParsedRecipeContent {
       continue;
     }
 
-    // Detect section headers
-    if (lowerLine.includes('ingredient') || lowerLine === 'ingredients:') {
+    // Detect section headers. A header is a line that IS the word, not any
+    // line mentioning it — "Mix all ingredients until smooth" is a step, and
+    // treating it as a header moved the rest of the recipe into the wrong
+    // list. Trailing punctuation and a parenthetical ("Ingredients (sauce):")
+    // are still headers.
+    if (INGREDIENTS_HEADER.test(stripDecoration(line))) {
       inIngredientsSection = true;
       inInstructionsSection = false;
       continue;
     }
 
-    if (
-      lowerLine.includes('instruction') ||
-      lowerLine.includes('direction') ||
-      lowerLine.includes('method') ||
-      lowerLine === 'steps:'
-    ) {
+    if (INSTRUCTIONS_HEADER.test(stripDecoration(line))) {
       inInstructionsSection = true;
       inIngredientsSection = false;
       continue;
@@ -192,25 +197,32 @@ export function parseRecipeFromText(rawText: string): ParsedRecipeContent {
       }
     }
 
+    const kind = classifyRecipeLine(line, {
+      inIngredientsSection,
+      inInstructionsSection,
+      seenIngredient: ingredients.length > 0,
+    });
+
     // Collect ingredient lines as raw text. Per-line parsing happens at the
     // caller via CRF — we used to call a regex parser here, but silent
     // regex output produces confident-looking-but-wrong quantities, which
     // is worse than knowing parsing failed.
-    if (inIngredientsSection || (!inInstructionsSection && isIngredientLine(line))) {
+    if (kind === 'ingredient') {
       const cleaned = line.replace(/^[\-\*•]\s*/, '').trim();
       if (cleaned.length > 0) {
         ingredients.push({ name: cleaned, quantity: undefined, unit: undefined, confidence: 0 });
-        inIngredientsSection = true;
       }
       continue;
     }
 
-    // Parse instruction lines
-    if (inInstructionsSection || isInstructionLine(line)) {
+    if (kind === 'instruction') {
       const cleaned = cleanInstructionText(line);
+      // A transcription may hand back the entire method as one line, so the
+      // step divisions come from the sentences rather than the line breaks.
+      // A line the recipe itself numbered is left whole.
       if (cleaned) {
-        instructions.push(cleaned);
-        inInstructionsSection = true;
+        if (/^\d+[.)]\s/.test(line)) instructions.push(cleaned);
+        else instructions.push(...splitIntoSteps(cleaned));
       }
     }
   }
@@ -338,29 +350,7 @@ function normalizeUnit(unit?: string): string | undefined {
   return UNIT_MAP[lower] || lower;
 }
 
-/**
- * Check if a line looks like an ingredient
- */
-function isIngredientLine(line: string): boolean {
-  // Check for quantity patterns
-  const hasQuantity = /^\s*[\d½¼¾⅓⅔⅛⅜⅝⅞]+/.test(line);
-  const hasUnit = /\b(cup|tbsp|tsp|oz|lb|g|kg|ml|l|tablespoon|teaspoon|ounce|pound|gram|kilogram)\b/i.test(line);
-  const hasBullet = /^[\-\*•]\s*/.test(line);
 
-  return hasQuantity || (hasBullet && hasUnit);
-}
-
-/**
- * Check if a line looks like an instruction step
- */
-function isInstructionLine(line: string): boolean {
-  // Numbered steps
-  if (/^\d+[\.\)]\s*/.test(line)) return true;
-
-  // Contains cooking verbs
-  const cookingVerbs = /\b(preheat|heat|cook|bake|fry|sauté|boil|simmer|stir|mix|combine|add|pour|place|remove|let|allow|set|cover|season|taste|serve|slice|dice|chop|mince|grate)\b/i;
-  return cookingVerbs.test(line);
-}
 
 
 /**
