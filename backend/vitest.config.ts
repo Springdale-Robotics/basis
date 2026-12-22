@@ -1,4 +1,15 @@
+import 'dotenv/config';
 import { defineConfig } from 'vitest/config';
+import { testTargets } from './test/test-env';
+
+// Local runs use their own database and Redis database, never the dev ones
+// (see test/test-env.ts). Set here, before any test file loads the app's
+// config, so `dotenv/config` there (which never overrides) keeps these.
+const targets = testTargets(process.env);
+if (targets) {
+  process.env.DATABASE_URL = targets.databaseUrl;
+  process.env.REDIS_URL = targets.redisUrl;
+}
 
 export default defineConfig({
   test: {
@@ -10,5 +21,7 @@ export default defineConfig({
     // argon2 is CPU-bound; parallel test files contend and timeout. Run
     // CalDAV tests sequentially.
     fileParallelism: false,
+    globalSetup: ['./test/global-setup.ts'],
+    env: targets ? { DATABASE_URL: targets.databaseUrl, REDIS_URL: targets.redisUrl } : {},
   },
 });
