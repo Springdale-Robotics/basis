@@ -20,7 +20,7 @@ import {
 import { lists, listItems } from '../../db/schema/lists.js';
 import { recipes, recipeIngredients } from '../../db/schema/recipes.js';
 import { calendarEvents, calendars } from '../../db/schema/calendars.js';
-import { getVisionProvider, getVisionProviderStatus } from './ai-providers/index.js';
+import { getVisionProvider, getVisionProviderStatus, type VisionResult } from './ai-providers/index.js';
 import { detectContentType } from './extractors/type-detector.js';
 import { normalizeListContent, parseListFromText } from './extractors/list-extractor.js';
 import { normalizeRecipeContent, parseRecipeFromText } from './extractors/recipe-extractor.js';
@@ -232,50 +232,11 @@ export async function processImageWithAI(sessionId: string, householdId: string)
 
       await updateProcessingStage(sessionId, 'llm_done');
 
-      // Use structured result if available
-      if (result.structured) {
-        detectedType = result.structured.type as ParsedContentType;
-        confidence = result.structured.confidence;
-        parsedContent = normalizeParsedContent(detectedType, result.structured.data);
-
-        logger.info({
-          sessionId,
-          detectedType,
-          confidence,
-        }, 'Using structured output from combined endpoint');
-      } else {
-        // Fall back to heuristic parsing
-        const detected = detectContentType(rawText);
-        detectedType = detected.type;
-        confidence = detected.confidence;
-        parsedContent = parseFromRawText(detectedType, rawText);
-        warnings.push('No structured data from AI, using heuristic parsing');
-
-        // The recipe heuristic emits raw ingredient strings only. Run them
-        // through CRF so the user sees structured quantities/units when the
-        // parser is available; degrade gracefully with a warning otherwise.
-        if (parsedContent.type === 'recipe' && parsedContent.data.ingredients?.length) {
-          const { parseIngredientLinesViaCRF, INGREDIENT_PARSER_UNAVAILABLE_WARNING } =
-            await import('../recipes/recipe-import.service.js');
-          const rawLines = parsedContent.data.ingredients.map((i) => i.name);
-          const outcome = await parseIngredientLinesViaCRF(rawLines);
-          parsedContent.data.ingredients = outcome.ingredients.map((ing) => ({
-            name: ing.name,
-            quantity: ing.quantity,
-            unit: ing.unit,
-            confidence: outcome.degraded ? 0 : 0.75,
-          }));
-          if (outcome.degraded) {
-            warnings.push(INGREDIENT_PARSER_UNAVAILABLE_WARNING);
-          }
-        }
-
-        logger.info({
-          sessionId,
-          detectedType,
-          confidence,
-        }, 'Falling back to heuristic parsing');
-      }
+      const structured = await structureVisionResult(result, sessionId);
+      detectedType = structured.detectedType;
+      confidence = structured.confidence;
+      parsedContent = structured.parsedContent;
+      warnings.push(...structured.warnings);
     } catch (parseError) {
       logger.error({ sessionId, error: parseError }, 'Combined parsing failed');
       throw parseError;
@@ -670,6 +631,74 @@ export async function getAIStatus(): Promise<{
 }
 
 // Helper functions
+
+/**
+ * Turn a vision provider's result into the parsed content a scan shows: use the
+ * provider's structure when it gave one, else detect the type and parse the
+ * raw text. Exported so the photo-import eval runs exactly this code.
+ */
+export async function structureVisionResult(
+  result: VisionResult,
+  sessionId?: string
+): Promise<{ detectedType: ParsedContentType; confidence: number; parsedContent: ParsedContent; warnings: string[] }> {
+  const warnings: string[] = [];
+  let detectedType: ParsedContentType;
+  let confidence: number;
+  let parsedContent: ParsedContent;
+
+  if (result.structured) {
+    detectedType = result.structured.type as ParsedContentType;
+    confidence = result.structured.confidence;
+    parsedContent = normalizeParsedContent(detectedType, result.structured.data);
+    // Providers that return ingredient lines as written (Claude) leave the
+    // quantity/unit split to the CRF parser, like the heuristic path.
+    await addIngredientQuantities(parsedContent, warnings);
+    logger.info({ sessionId, detectedType, confidence }, 'Using structured output from combined endpoint');
+  } else {
+    const detected = detectContentType(result.rawText);
+    detectedType = detected.type;
+    confidence = detected.confidence;
+    parsedContent = parseFromRawText(detectedType, result.rawText);
+    warnings.push('No structured data from AI, using heuristic parsing');
+    // The recipe heuristic emits raw ingredient strings only.
+    await addIngredientQuantities(parsedContent, warnings);
+    logger.info({ sessionId, detectedType, confidence }, 'Falling back to heuristic parsing');
+  }
+
+  return { detectedType, confidence, parsedContent, warnings };
+}
+
+/**
+ * Split recipe ingredient lines that arrived without quantities ("1½ tsp.
+ * baking powder") into quantity / unit / name with the CRF parser. Leaves
+ * ingredients alone when the provider already supplied quantities. Degrades
+ * with a warning when the parser is unavailable.
+ */
+export async function addIngredientQuantities(parsedContent: ParsedContent, warnings: string[]): Promise<void> {
+  if (parsedContent.type !== 'recipe' || !parsedContent.data.ingredients?.length) return;
+  const unquantified = parsedContent.data.ingredients.every((i) => i.quantity == null && !i.unit);
+  if (!unquantified) return;
+
+  const { parseIngredientLinesViaCRF, INGREDIENT_PARSER_UNAVAILABLE_WARNING } = await import(
+    '../recipes/recipe-import.service.js'
+  );
+  const lines = parsedContent.data.ingredients.map((i) => i.name);
+  const outcome = await parseIngredientLinesViaCRF(lines);
+  parsedContent.data.ingredients = outcome.ingredients.map((ing, i) => ({
+    // The line as written. The review text uses it, so the import parses the
+    // same words this did; rebuilt from the pieces it lost "(8 oz)", "large",
+    // and the card's own abbreviations ("1-½C" came back as "1.5 cup").
+    text: lines[i],
+    name: ing.name,
+    quantity: ing.quantity,
+    unit: ing.unit,
+    // Preparation words the parser splits off ("finely grated") — dropping
+    // them turned "3c. finely grated zucchini" into "3 cup zucchini".
+    notes: ing.notes,
+    confidence: outcome.degraded ? 0 : 0.75,
+  }));
+  if (outcome.degraded) warnings.push(INGREDIENT_PARSER_UNAVAILABLE_WARNING);
+}
 
 function normalizeParsedContent(type: ParsedContentType, data: unknown): ParsedContent {
   switch (type) {

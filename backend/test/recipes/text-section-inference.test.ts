@@ -13,7 +13,7 @@ import { parseRecipeTextWithConfidence } from '../../src/modules/recipes/recipe-
  */
 
 /** Verbatim transcription of both sides of the Spoon Bread card. */
-const CARD_FRONT = `Spoon Bread -Donna James
+const CARD_FRONT = `Spoon Bread -Robin Ames
 2 eggs
 1-1/2 c (6oz) Mild Cheddar, divided
 1 can (8oz) Cream style corn
@@ -31,7 +31,7 @@ describe('parseRecipeTextWithConfidence: a card photographed front and back', ()
   const result = parseRecipeTextWithConfidence([CARD_FRONT, CARD_BACK].join('\n\n'));
 
   it('takes the title from the first line', () => {
-    expect(result.recipe.title).toBe('Spoon Bread -Donna James');
+    expect(result.recipe.title).toBe('Spoon Bread -Robin Ames');
   });
 
   it('stops the ingredients where the quantities stop', () => {
@@ -216,7 +216,7 @@ describe('parseRecipeTextWithConfidence: a reader that writes markdown', () => {
    */
   const MARKDOWN = [
     '**Title:**',
-    'Spoon Bread - Donna James',
+    'Spoon Bread - Robin Ames',
     '',
     '**Ingredients:**',
     '- 2 eggs',
@@ -231,7 +231,7 @@ describe('parseRecipeTextWithConfidence: a reader that writes markdown', () => {
 
   it('reads the title from beneath its label', () => {
     // "**Title:**" is a label for the line under it, not a name.
-    expect(result.recipe.title).toBe('Spoon Bread - Donna James');
+    expect(result.recipe.title).toBe('Spoon Bread - Robin Ames');
   });
 
   it('sees bulleted lines as the ingredients they are', () => {
@@ -254,5 +254,59 @@ describe('parseRecipeTextWithConfidence: a reader that writes markdown', () => {
     expect(plain.recipe.title).toBe('Pancakes');
     expect(plain.recipe.ingredients.map((i) => i.name)).toEqual(['2 cups flour']);
     expect(plain.recipe.instructions).toEqual(['Fry until golden.']);
+  });
+});
+
+/**
+ * Text between the title and an explicit "Ingredients" heading is the
+ * recipe's description — a serving note, a tip, a headnote. Photo import puts
+ * Claude's notes exactly there in the review text, and the parser used to
+ * throw them away: "Excellent à la mode…" vanished from every saved recipe.
+ */
+describe('description between the title and the Ingredients heading', () => {
+  const reviewText = [
+    'Chocolate-Nut Zucchini Cake',
+    '',
+    '* Excellent à la mode with french vanilla ice cream.',
+    '',
+    'Cook: 75 min | Servings: 10',
+    '',
+    'Ingredients',
+    '3 cup flour',
+    '4 eggs',
+    '',
+    'Instructions',
+    '1. Melt chocolate.',
+    '2. Bake 1 hour.',
+  ].join('\n');
+
+  it('keeps the note as the description', () => {
+    const { recipe } = parseRecipeTextWithConfidence(reviewText);
+    expect(recipe.title).toBe('Chocolate-Nut Zucchini Cake');
+    expect(recipe.description).toBe('Excellent à la mode with french vanilla ice cream.');
+  });
+
+  it('keeps the metadata line out of the description but still reads it', () => {
+    const { recipe } = parseRecipeTextWithConfidence(reviewText);
+    expect(recipe.description).not.toMatch(/Servings|Cook:/);
+    expect(recipe.servings).toBe(10);
+    expect(recipe.cookTimeMinutes).toBe(75);
+  });
+
+  it('joins a multi-line headnote', () => {
+    const { recipe } = parseRecipeTextWithConfidence(
+      'Turkish Slippers\nDon\'t undercook.\nGo easy on cot cheese.\nIngredients\n1 egg\nInstructions\n1. Bake.'
+    );
+    expect(recipe.description).toBe("Don't undercook.\nGo easy on cot cheese.");
+  });
+
+  it('has no description when the Ingredients heading follows the title directly', () => {
+    const { recipe } = parseRecipeTextWithConfidence('Pancakes\nIngredients\n1 cup flour\nInstructions\n1. Mix.');
+    expect(recipe.description).toBeUndefined();
+  });
+
+  it('does not invent a description when there is no Ingredients heading', () => {
+    const { recipe } = parseRecipeTextWithConfidence('Pancakes\nA family favourite.\n1 cup flour\n2 eggs\nMix and fry.');
+    expect(recipe.description).toBeUndefined();
   });
 });
