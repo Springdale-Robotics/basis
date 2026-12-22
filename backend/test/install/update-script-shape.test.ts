@@ -88,3 +88,22 @@ describe('update-self hands off to the post-update unit', () => {
     );
   });
 });
+
+describe('update-self removes old versions (#128)', () => {
+  const script = scriptFor('update-self');
+
+  it("runs the new release's cleanup script after staging and before switching versions", () => {
+    const staged = script.indexOf('mv "$EXTRACTED" "$DEST"');
+    const prune = script.indexOf('bash "$PRUNE" /opt/basis/current "$NEW_VERSION"');
+    const swap = script.indexOf('ln -sfn "versions/$NEW_VERSION" /opt/basis/current.new');
+    expect(script).toContain('PRUNE="$DEST/backend/deploy/native/prune-old-versions.sh"');
+    expect(staged).toBeGreaterThan(-1);
+    expect(prune).toBeGreaterThan(staged);
+    expect(swap).toBeGreaterThan(prune);
+  });
+
+  it('never lets a failed cleanup fail the update', () => {
+    expect(script).toMatch(/bash "\$PRUNE" [^\n]*\|\| echo/);
+  });
+});
+

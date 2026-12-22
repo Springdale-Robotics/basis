@@ -20,9 +20,11 @@
 # was left crash-looping under systemd Restart=always, with recovery entirely
 # manual. This makes the common failure self-healing.
 #
-# After a healthy update it deletes old version folders (each is close to 1 GB),
-# keeping only the current version and the previous one, which is the rollback
-# target. Nothing is deleted after a failed update, so rollback keeps working.
+# Changing this file does NOT reach existing boxes through the Update button:
+# install.sh installs it root-owned (the unit runs it as root), so the updater,
+# running as the basis user, can't replace it. Changes arrive only when
+# install.sh is re-run. Put anything an update must deliver in the update
+# script (installer-commands.ts) instead; see prune-old-versions.sh.
 #
 # It rolls back CODE only. The DB pre-update snapshot is NOT auto-restored:
 # forward migrations are usually additive, so the old code runs fine against the
@@ -89,50 +91,6 @@ restart_service() {
   $SYSTEMCTL restart basis
 }
 
-# Deletes versions/* except the current and previous versions. Runs as root, so
-# it gives up, deleting nothing, whenever the layout isn't the one the updater
-# makes: current not a plain versions/<name> link, no previous version known,
-# or the current folder missing. It never follows symlinks and never leaves
-# the versions folder's filesystem.
-prune_old_versions() {
-  local current keep_cur keep_prev versions_dir d name
-
-  current=$(readlink "$CURRENT_LINK" 2>/dev/null || true)
-  keep_cur=${current#versions/}
-  keep_cur=${keep_cur%/}
-  case "$current" in versions/*) ;; *) keep_cur="" ;; esac
-  case "$keep_cur" in ''|.|..|*/*)
-    log "not removing old versions: current points at '$current', not a versions/ folder"
-    return 0 ;;
-  esac
-
-  keep_prev=${PREV_TARGET#versions/}
-  keep_prev=${keep_prev%/}
-  case "$keep_prev" in ''|.|..|*/*)
-    log "not removing old versions: no usable previous version recorded"
-    return 0 ;;
-  esac
-
-  versions_dir="$(dirname "$CURRENT_LINK")/versions"
-  if [ ! -d "$versions_dir/$keep_cur" ] || [ -L "$versions_dir/$keep_cur" ]; then
-    log "not removing old versions: $versions_dir/$keep_cur is not a folder"
-    return 0
-  fi
-
-  for d in "$versions_dir"/*; do
-    [ -d "$d" ] && [ ! -L "$d" ] || continue
-    name=$(basename "$d")
-    [ "$name" = "$keep_cur" ] && continue
-    [ "$name" = "$keep_prev" ] && continue
-    if rm -rf --one-file-system -- "$d"; then
-      log "removed old version $name"
-    else
-      log "could not fully remove old version $name"
-    fi
-  done
-  return 0
-}
-
 healthy() {
   local i
   for ((i = 0; i < RETRIES; i++)); do
@@ -155,7 +113,6 @@ restart_service
 
 if healthy; then
   log "$NEW_VERSION is healthy"
-  prune_old_versions
   exit 0
 fi
 

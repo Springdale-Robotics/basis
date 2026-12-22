@@ -159,6 +159,14 @@ mkdir -p "/opt/basis/versions"
 rm -rf "$DEST"
 mv "$EXTRACTED" "$DEST"
 
+# Delete old version folders (#128), keeping the running version (the rollback
+# target) and the one just staged. Runs the new release's script as this user,
+# who owns the folders. Never fails the update.
+PRUNE="$DEST/backend/deploy/native/prune-old-versions.sh"
+if [ -f "$PRUNE" ]; then
+  bash "$PRUNE" /opt/basis/current "$NEW_VERSION" || echo "Old versions: cleanup failed; continuing."
+fi
+
 # Runtime-downloaded binaries (cloudflared) live in the persistent
 # /opt/basis/bin, not the version dir — otherwise this update orphans the
 # guided "Install cloudflared" download and the tunnel silently fails to start
@@ -248,12 +256,18 @@ echo "  (Connection to this terminal will drop when the service restarts.)"
 # plain detached restart if this release predates the watchdog script.
 WATCHDOG="$DEST/backend/deploy/native/post-update-watchdog.sh"
 
-# Refresh the stable copy the systemd unit execs, so watchdog fixes ship through
-# the Update button. The unit file itself lives in /etc and can only change via
-# install.sh, but it is a thin exec shim, so that is fine.
+# Try to refresh the stable copy the systemd unit execs. On a box set up by
+# install.sh that copy is root-owned, because the unit runs it as root, so this
+# user can't replace it and watchdog changes only arrive by re-running
+# install.sh. That is deliberate: a file this user could rewrite must not run
+# as root. Anything that has to reach existing boxes through the Update button
+# belongs in this script, not the watchdog.
 if [ -f "$WATCHDOG" ]; then
-  cp "$WATCHDOG" /opt/basis/post-update-watchdog.sh 2>/dev/null || true
-  chmod 0755 /opt/basis/post-update-watchdog.sh 2>/dev/null || true
+  if cp "$WATCHDOG" /opt/basis/post-update-watchdog.sh 2>/dev/null; then
+    chmod 0755 /opt/basis/post-update-watchdog.sh 2>/dev/null || true
+  else
+    echo "Keeping the installed post-update watchdog (root-owned; install.sh updates it)."
+  fi
 fi
 
 # Hand the watchdog its arguments. Written to a temp file and moved into place
