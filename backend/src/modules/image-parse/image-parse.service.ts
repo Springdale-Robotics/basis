@@ -20,7 +20,7 @@ import {
 import { lists, listItems } from '../../db/schema/lists.js';
 import { recipes, recipeIngredients } from '../../db/schema/recipes.js';
 import { calendarEvents, calendars } from '../../db/schema/calendars.js';
-import { getVisionProvider, getVisionProviderStatus } from './ai-providers/index.js';
+import { getVisionProvider, getVisionProviderStatus, type VisionResult } from './ai-providers/index.js';
 import { detectContentType } from './extractors/type-detector.js';
 import { normalizeListContent, parseListFromText } from './extractors/list-extractor.js';
 import { normalizeRecipeContent, parseRecipeFromText } from './extractors/recipe-extractor.js';
@@ -232,37 +232,11 @@ export async function processImageWithAI(sessionId: string, householdId: string)
 
       await updateProcessingStage(sessionId, 'llm_done');
 
-      // Use structured result if available
-      if (result.structured) {
-        detectedType = result.structured.type as ParsedContentType;
-        confidence = result.structured.confidence;
-        parsedContent = normalizeParsedContent(detectedType, result.structured.data);
-        // Providers that return ingredient lines as written (Claude) leave the
-        // quantity/unit split to the CRF parser, like the heuristic path.
-        await addIngredientQuantities(parsedContent, warnings);
-
-        logger.info({
-          sessionId,
-          detectedType,
-          confidence,
-        }, 'Using structured output from combined endpoint');
-      } else {
-        // Fall back to heuristic parsing
-        const detected = detectContentType(rawText);
-        detectedType = detected.type;
-        confidence = detected.confidence;
-        parsedContent = parseFromRawText(detectedType, rawText);
-        warnings.push('No structured data from AI, using heuristic parsing');
-
-        // The recipe heuristic emits raw ingredient strings only.
-        await addIngredientQuantities(parsedContent, warnings);
-
-        logger.info({
-          sessionId,
-          detectedType,
-          confidence,
-        }, 'Falling back to heuristic parsing');
-      }
+      const structured = await structureVisionResult(result, sessionId);
+      detectedType = structured.detectedType;
+      confidence = structured.confidence;
+      parsedContent = structured.parsedContent;
+      warnings.push(...structured.warnings);
     } catch (parseError) {
       logger.error({ sessionId, error: parseError }, 'Combined parsing failed');
       throw parseError;
@@ -657,6 +631,42 @@ export async function getAIStatus(): Promise<{
 }
 
 // Helper functions
+
+/**
+ * Turn a vision provider's result into the parsed content a scan shows: use the
+ * provider's structure when it gave one, else detect the type and parse the
+ * raw text. Exported so the photo-import eval runs exactly this code.
+ */
+export async function structureVisionResult(
+  result: VisionResult,
+  sessionId?: string
+): Promise<{ detectedType: ParsedContentType; confidence: number; parsedContent: ParsedContent; warnings: string[] }> {
+  const warnings: string[] = [];
+  let detectedType: ParsedContentType;
+  let confidence: number;
+  let parsedContent: ParsedContent;
+
+  if (result.structured) {
+    detectedType = result.structured.type as ParsedContentType;
+    confidence = result.structured.confidence;
+    parsedContent = normalizeParsedContent(detectedType, result.structured.data);
+    // Providers that return ingredient lines as written (Claude) leave the
+    // quantity/unit split to the CRF parser, like the heuristic path.
+    await addIngredientQuantities(parsedContent, warnings);
+    logger.info({ sessionId, detectedType, confidence }, 'Using structured output from combined endpoint');
+  } else {
+    const detected = detectContentType(result.rawText);
+    detectedType = detected.type;
+    confidence = detected.confidence;
+    parsedContent = parseFromRawText(detectedType, result.rawText);
+    warnings.push('No structured data from AI, using heuristic parsing');
+    // The recipe heuristic emits raw ingredient strings only.
+    await addIngredientQuantities(parsedContent, warnings);
+    logger.info({ sessionId, detectedType, confidence }, 'Falling back to heuristic parsing');
+  }
+
+  return { detectedType, confidence, parsedContent, warnings };
+}
 
 /**
  * Split recipe ingredient lines that arrived without quantities ("1½ tsp.
