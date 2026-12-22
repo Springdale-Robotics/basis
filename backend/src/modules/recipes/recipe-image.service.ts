@@ -36,7 +36,8 @@ export async function processRecipeImage(input: Buffer): Promise<ProcessedImage>
   }
 
   const mimeType = `image/${metadata.format}`;
-  if (!ALLOWED_MIME_TYPES.includes(mimeType) && metadata.format !== 'jpg') {
+  // sharp reports JPEGs as "jpeg", never "jpg", so the MIME check covers them.
+  if (!ALLOWED_MIME_TYPES.includes(mimeType)) {
     throw new Error(`Unsupported image format: ${metadata.format}. Allowed formats: JPEG, PNG, WebP, GIF.`);
   }
 
