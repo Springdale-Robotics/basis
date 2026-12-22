@@ -33,7 +33,7 @@ describe('addIngredientQuantities', () => {
 
     expect(mocks.crf).toHaveBeenCalledWith(['1½ tsp. baking powder']);
     expect(content.data.ingredients).toEqual([
-      { name: 'baking powder', quantity: 1.5, unit: 'teaspoon', confidence: 0.75 },
+      { text: '1½ tsp. baking powder', name: 'baking powder', quantity: 1.5, unit: 'teaspoon', confidence: 0.75 },
     ]);
     expect(warnings).toEqual([]);
   });
@@ -47,6 +47,22 @@ describe('addIngredientQuantities', () => {
     const content = recipe([{ name: '3c. finely grated zucchini' }]);
     await addIngredientQuantities(content, []);
     expect(content.data.ingredients[0]).toMatchObject({ name: 'zucchini', quantity: 3, unit: 'cup', notes: 'finely grated' });
+  });
+
+  it('keeps each line as written, for the review text', async () => {
+    // Rebuilt from the pieces, "1 pkg. (8 oz) corn muffin mix" came back as
+    // "1 pkg corn muffin mix", which the import's second parse then misread.
+    mocks.crf.mockResolvedValue({
+      degraded: false,
+      confidence: 0.9,
+      ingredients: [
+        { name: 'corn muffin mix', quantity: 1, unit: 'pkg' },
+        { name: 'Mild Cheddar', quantity: 1.5, unit: 'cup', notes: 'divided' },
+      ],
+    });
+    const content = recipe([{ name: '1 pkg. (8 oz) corn muffin mix' }, { name: '1-½C Mild Cheddar, divided' }]);
+    await addIngredientQuantities(content, []);
+    expect(content.data.ingredients.map((i) => i.text)).toEqual(['1 pkg. (8 oz) corn muffin mix', '1-½C Mild Cheddar, divided']);
   });
 
   it('leaves ingredients alone when the provider already gave quantities', async () => {

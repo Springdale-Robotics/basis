@@ -27,6 +27,8 @@ export interface ParsedRecipeIngredient {
   unit?: string;
   notes?: string;
   confidence: number;
+  /** The line as read from the photo, when the fields above were parsed out of it. */
+  text?: string;
 }
 
 export interface ParsedRecipeContent {

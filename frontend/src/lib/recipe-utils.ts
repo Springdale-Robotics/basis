@@ -37,6 +37,13 @@ export function formatOcrForEditing(rawText: string | null, parsedContent: Parse
     sections.push('Ingredients');
     if (data.ingredients && data.ingredients.length > 0) {
       for (const ing of data.ingredients) {
+        // Prefer the line as written: rebuilding it from the parsed pieces
+        // loses whatever the parser didn't capture ("(8 oz)", "large") and
+        // rewrites the card's abbreviations ("1-½C" became "1.5 cup").
+        if (ing.text?.trim()) {
+          sections.push(ing.text.trim());
+          continue;
+        }
         const parts: string[] = [];
         if (ing.quantity != null) parts.push(String(ing.quantity));
         if (ing.unit) parts.push(ing.unit);

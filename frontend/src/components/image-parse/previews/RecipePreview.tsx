@@ -30,7 +30,8 @@ export function RecipePreview({ content, onContentChange }: RecipePreviewProps) 
 
   const updateIngredient = (index: number, updates: Partial<ParsedRecipeIngredient>) => {
     const ingredients = [...localContent.ingredients];
-    ingredients[index] = { ...ingredients[index], ...updates };
+    // An edited ingredient no longer matches the line it was read from.
+    ingredients[index] = { ...ingredients[index], ...updates, text: undefined };
     updateContent({ ingredients });
   };
 

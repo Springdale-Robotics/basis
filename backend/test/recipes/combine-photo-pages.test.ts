@@ -34,4 +34,26 @@ describe('combinePagesForEditing', () => {
     const plain = combinePagesForEditing([{ ...front, parsedContent: null }, { ...back, parsedContent: null }]);
     expect(plain).toBe(`${front.rawText}\n\n${back.rawText}`);
   });
+
+  it('shows each ingredient as written when the line was kept, not rebuilt from its pieces', () => {
+    const page = {
+      rawText: 'Corn Bake\n1 pkg. (8 oz) corn muffin mix\n2 large eggs',
+      parsedContent: {
+        type: 'recipe' as const,
+        data: {
+          title: 'Corn Bake',
+          ingredients: [
+            { text: '1 pkg. (8 oz) corn muffin mix', name: 'corn muffin mix', quantity: 1, unit: 'pkg', notes: '8 oz', confidence: 0.75 },
+            { name: 'eggs', quantity: 2, confidence: 0.75 },
+          ],
+          instructions: ['Mix.'],
+        },
+      },
+    };
+    const lines = combinePagesForEditing([page]).split('\n');
+    expect(lines).toContain('1 pkg. (8 oz) corn muffin mix');
+    // No kept line (an edited ingredient, or one from an older session): rebuilt as before.
+    expect(lines).toContain('2 eggs');
+  });
 });
+
