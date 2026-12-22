@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, rmSync, symlinkSync, mkdirSync, readlinkSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, symlinkSync, mkdirSync, readlinkSync, readFileSync, existsSync, readdirSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -113,5 +113,64 @@ describe('post-update watchdog', () => {
 
     expect(result.stdout).toContain('refusing suspicious rollback target');
     expect(result.currentTarget).toBe('versions/0.1.21-alpha');
+  });
+
+  describe('removing old versions (#128)', () => {
+    function addVersions(...names: string[]) {
+      for (const n of names) {
+        mkdirSync(join(dir, 'versions', n, 'backend'), { recursive: true });
+        writeFileSync(join(dir, 'versions', n, 'backend/index.js'), 'x');
+      }
+    }
+    const versions = () => readdirSync(join(dir, 'versions')).sort();
+
+    it('keeps only the current and previous versions after a healthy update', () => {
+      addVersions('0.1.18-alpha', '0.1.19-alpha', '20260528-051330');
+      const result = runWatchdog({ prevTarget: 'versions/0.1.20-alpha', healthy: true });
+
+      expect(result.status).toBe(0);
+      expect(versions()).toEqual(['0.1.20-alpha', '0.1.21-alpha']);
+      expect(result.stdout).toContain('removed old version 0.1.18-alpha');
+      expect(result.stdout).toContain('removed old version 20260528-051330');
+    });
+
+    it('deletes nothing after a failed update, so rollback still works', () => {
+      addVersions('0.1.19-alpha');
+      runWatchdog({ prevTarget: 'versions/0.1.20-alpha', healthy: false });
+      expect(versions()).toEqual(['0.1.19-alpha', '0.1.20-alpha', '0.1.21-alpha']);
+    });
+
+    it.each([
+      ['', 'no previous version'],
+      ['versions/../../../etc', 'a refused previous version'],
+      ['versions/0.1.20-alpha/backend', 'a previous version nested inside a folder'],
+    ])('deletes nothing with %j as the previous version (%s)', (prevTarget) => {
+      addVersions('0.1.19-alpha');
+      runWatchdog({ prevTarget, healthy: true });
+      expect(versions()).toEqual(['0.1.19-alpha', '0.1.20-alpha', '0.1.21-alpha']);
+    });
+
+    it('deletes nothing when current is not a versions/ folder', () => {
+      addVersions('0.1.19-alpha');
+      const elsewhere = join(dir, 'elsewhere');
+      mkdirSync(elsewhere);
+      unlinkSync(join(dir, 'current'));
+      symlinkSync(elsewhere, join(dir, 'current'));
+
+      runWatchdog({ prevTarget: 'versions/0.1.20-alpha', healthy: true });
+      expect(versions()).toEqual(['0.1.19-alpha', '0.1.20-alpha', '0.1.21-alpha']);
+    });
+
+    it("leaves files and symlinks in versions/ alone, and never follows a symlink's target", () => {
+      const outside = join(dir, 'outside');
+      mkdirSync(outside);
+      writeFileSync(join(outside, 'keep.txt'), 'x');
+      symlinkSync(outside, join(dir, 'versions', 'linked'));
+      writeFileSync(join(dir, 'versions', 'notes.txt'), 'x');
+
+      runWatchdog({ prevTarget: 'versions/0.1.20-alpha', healthy: true });
+      expect(versions()).toEqual(['0.1.20-alpha', '0.1.21-alpha', 'linked', 'notes.txt']);
+      expect(existsSync(join(outside, 'keep.txt'))).toBe(true);
+    });
   });
 });
