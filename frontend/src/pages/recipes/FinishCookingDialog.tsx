@@ -18,16 +18,17 @@ import { inventoryApi } from '@/api/inventory';
 import type { RecipeIngredient } from '@/types/models';
 import { useInventoryTier } from '@/hooks/useInventoryTier';
 import { toast } from '@/hooks/useToast';
-
-function errorMessage(error: unknown, fallback: string): string {
-  return error instanceof Error ? error.message : fallback;
-}
+import { getErrorMessage } from '@/lib/api-error';
 
 interface FinishCookingDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   recipeId: string;
   ingredients: RecipeIngredient[];
+  /** Serving scale from cook mode — deductions run at this multiple, not 1x. */
+  servingsMultiplier?: number;
+  /** When cooking from the meal plan, finishing marks this entry cooked. */
+  mealPlanId?: string;
   onComplete: () => void;
 }
 
@@ -48,6 +49,8 @@ export function FinishCookingDialog({
   onOpenChange,
   recipeId,
   ingredients,
+  servingsMultiplier = 1,
+  mealPlanId,
   onComplete,
 }: FinishCookingDialogProps) {
   const { isAdvanced } = useInventoryTier();
@@ -65,9 +68,9 @@ export function FinishCookingDialog({
       inventoryIngredients.map(ing => ({
         ingredientId: ing.id,
         name: ing.name,
-        originalAmount: ing.amount,
+        originalAmount: ing.amount * servingsMultiplier,
         unit: ing.unit,
-        actualAmount: ing.amount,
+        actualAmount: ing.amount * servingsMultiplier,
         skipped: false,
         inventoryItemId: ing.inventoryItemId,
       }))
@@ -82,12 +85,16 @@ export function FinishCookingDialog({
   const handleYesUsedAll = async () => {
     setIsSubmitting(true);
     try {
-      await recipesApi.finishCooking(recipeId, { deductInventory: true });
+      await recipesApi.finishCooking(recipeId, {
+        deductInventory: true,
+        servingsMultiplier,
+        mealPlanId,
+      });
       onComplete();
     } catch (error) {
       toast({
         title: 'Could not update inventory',
-        description: errorMessage(error, 'Failed to deduct ingredients. Your inventory was not changed.'),
+        description: getErrorMessage(error, 'Failed to deduct ingredients. Your inventory was not changed.'),
         variant: 'destructive',
       });
     } finally {
@@ -119,6 +126,8 @@ export function FinishCookingDialog({
     try {
       const request: FinishCookingRequest = {
         deductInventory: true,
+        servingsMultiplier,
+        mealPlanId,
         adjustments: adjustments.map(adj => ({
           ingredientId: adj.ingredientId,
           actualQuantityUsed: adj.skipped ? 0 : adj.actualAmount,
@@ -130,7 +139,7 @@ export function FinishCookingDialog({
     } catch (error) {
       toast({
         title: 'Could not update inventory',
-        description: errorMessage(error, 'Failed to deduct ingredients. Your inventory was not changed.'),
+        description: getErrorMessage(error, 'Failed to deduct ingredients. Your inventory was not changed.'),
         variant: 'destructive',
       });
     } finally {
@@ -142,7 +151,7 @@ export function FinishCookingDialog({
   const handleBasicFinish = async () => {
     setIsSubmitting(true);
     try {
-      await recipesApi.finishCooking(recipeId, { deductInventory: false });
+      await recipesApi.finishCooking(recipeId, { deductInventory: false, mealPlanId });
       // Mark used-up items as out of stock. Track failures instead of silently
       // swallowing them — otherwise the user thinks stock updated when it didn't.
       const failed: string[] = [];
@@ -164,7 +173,7 @@ export function FinishCookingDialog({
     } catch (error) {
       toast({
         title: 'Could not finish cooking',
-        description: errorMessage(error, 'Something went wrong. Please try again.'),
+        description: getErrorMessage(error, 'Something went wrong. Please try again.'),
         variant: 'destructive',
       });
     } finally {
@@ -193,7 +202,7 @@ export function FinishCookingDialog({
 
   return (
     <Dialog open={open} onOpenChange={handleClose}>
-      <DialogContent className="sm:max-w-[500px]">
+      <DialogContent className="sm:max-w-lg">
         {step === 'confirm' ? (
           <>
             <DialogHeader>
@@ -227,12 +236,15 @@ export function FinishCookingDialog({
                     onClick={async () => {
                       setIsSubmitting(true);
                       try {
-                        await recipesApi.finishCooking(recipeId, { deductInventory: false });
+                        await recipesApi.finishCooking(recipeId, {
+                          deductInventory: false,
+                          mealPlanId,
+                        });
                         onComplete();
                       } catch (error) {
                         toast({
                           title: 'Could not finish cooking',
-                          description: errorMessage(error, 'Something went wrong. Please try again.'),
+                          description: getErrorMessage(error, 'Something went wrong. Please try again.'),
                           variant: 'destructive',
                         });
                       } finally {

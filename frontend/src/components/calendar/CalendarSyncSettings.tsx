@@ -1,3 +1,4 @@
+import { DEFAULT_COLOR } from './calendar-utils';
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
@@ -10,6 +11,7 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { LoadingSpinner } from '@/components/shared/LoadingSpinner';
 import {
   Card,
   CardContent,
@@ -35,7 +37,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
-import { calendarsApi } from '@/api/calendars';
+import { calendarsApi, relayHandoffUrl } from '@/api/calendars';
 import type { Calendar } from '@/types/models';
 import { formatDistanceToNow } from 'date-fns';
 import { toast } from '@/hooks/useToast';
@@ -57,10 +59,10 @@ export function CalendarSyncSettings({ calendars }: CalendarSyncSettingsProps) {
     if (calendar.colorIndex !== undefined && calendar.colorIndex >= 0) {
       return getColorForIndex(colorPalette as ColorPalette, calendar.colorIndex);
     }
-    return calendar.color || '#4A90D9';
+    return calendar.color || DEFAULT_COLOR;
   };
   const [calendarName, setCalendarName] = useState('');
-  const [calendarColor, setCalendarColor] = useState('#4285F4');
+  const [calendarColor, setCalendarColor] = useState(DEFAULT_COLOR);
 
   // Check if Google sync is configured
   const { data: googleStatus } = useQuery({
@@ -79,8 +81,16 @@ export function CalendarSyncSettings({ calendars }: CalendarSyncSettingsProps) {
   const connectMutation = useMutation({
     mutationFn: calendarsApi.startGoogleConnect,
     onSuccess: (data) => {
-      // Redirect to Google OAuth
-      window.location.href = data.authUrl;
+      try {
+        // Redirect to Google OAuth
+        window.location.href = relayHandoffUrl(data.relayStart, data.authUrl);
+      } catch (err) {
+        toast({
+          title: 'Connection Failed',
+          description: err instanceof Error ? err.message : 'Could not start Google Calendar connection.',
+          variant: 'destructive',
+        });
+      }
     },
     onError: () => {
       toast({
@@ -273,7 +283,7 @@ export function CalendarSyncSettings({ calendars }: CalendarSyncSettingsProps) {
                             {calendar.syncError && (
                               <div className="text-xs text-destructive flex items-center gap-1 mt-1">
                                 <AlertCircle className="h-3 w-3" />
-                                {calendar.syncError}
+                                {calendar.syncError.split('|count:')[0]}
                               </div>
                             )}
                           </div>
@@ -321,7 +331,7 @@ export function CalendarSyncSettings({ calendars }: CalendarSyncSettingsProps) {
 
           {loadingGoogleCalendars ? (
             <div className="flex items-center justify-center py-8">
-              <Loader2 className="h-8 w-8 animate-spin" />
+              <LoadingSpinner size="lg" />
             </div>
           ) : (
             <div className="space-y-4">
@@ -348,6 +358,11 @@ export function CalendarSyncSettings({ calendars }: CalendarSyncSettingsProps) {
                           {cal.primary && (
                             <Badge variant="secondary" className="ml-2 text-xs">
                               Primary
+                            </Badge>
+                          )}
+                          {cal.accessRole && !['owner', 'writer'].includes(cal.accessRole) && (
+                            <Badge variant="outline" className="ml-2 text-xs">
+                              Read-only
                             </Badge>
                           )}
                         </div>
@@ -378,7 +393,7 @@ export function CalendarSyncSettings({ calendars }: CalendarSyncSettingsProps) {
                   <Input
                     value={calendarColor}
                     onChange={(e) => setCalendarColor(e.target.value)}
-                    placeholder="#4285F4"
+                    placeholder={DEFAULT_COLOR}
                     className="flex-1"
                   />
                 </div>

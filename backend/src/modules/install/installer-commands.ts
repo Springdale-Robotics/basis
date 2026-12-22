@@ -1,5 +1,14 @@
 import { resolve } from 'path';
 import { promises as fs } from 'fs';
+import { config } from '../../config/index.js';
+import { getAppVersion } from '../../lib/app-version.js';
+import { compareVersions } from '../../lib/semver.js';
+import { resolveLatestRelease } from './github-release.js';
+
+/** Single-quote a value for safe interpolation into a bash script. */
+function shSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
 
 /**
  * Allowlisted "guided install" commands.
@@ -24,6 +33,16 @@ export interface InstallerCommand {
  *  same path works in dev (`npm run dev`) and production. */
 export const LOCAL_BIN_DIR = resolve(process.cwd(), 'bin');
 export const CLOUDFLARED_LOCAL_PATH = resolve(LOCAL_BIN_DIR, 'cloudflared');
+export const FRPC_LOCAL_PATH = resolve(LOCAL_BIN_DIR, 'frpc');
+
+/**
+ * Pinned frp release for the Basis Remote tunnel client. Pinned (not
+ * `latest`) because the asset filenames embed the version and because a pin
+ * is what makes the sha256 verification below meaningful. Keep in sync with
+ * the relay's pin in cloud/deploy/provision.sh so client/server stay within
+ * a compatible protocol range.
+ */
+export const FRP_VERSION = '0.61.1';
 
 async function ensureBinDir(): Promise<void> {
   await fs.mkdir(LOCAL_BIN_DIR, { recursive: true });
@@ -44,7 +63,26 @@ function cloudflaredAsset(platform: NodeJS.Platform, arch: string): string {
   throw new Error(`Unsupported platform: ${platform}/${arch}`);
 }
 
-const COMMANDS: InstallerCommand[] = [
+function frpAsset(platform: NodeJS.Platform, arch: string): string {
+  // frp release naming, see github.com/fatedier/frp/releases:
+  //   frp_<version>_<os>_<arch>.tar.gz  (tarball contains both frps and frpc)
+  if (platform === 'linux') {
+    if (arch === 'arm64' || arch === 'aarch64') return `frp_${FRP_VERSION}_linux_arm64`;
+    if (arch === 'arm') return `frp_${FRP_VERSION}_linux_arm`;
+    return `frp_${FRP_VERSION}_linux_amd64`;
+  }
+  if (platform === 'darwin') {
+    return arch === 'arm64'
+      ? `frp_${FRP_VERSION}_darwin_arm64`
+      : `frp_${FRP_VERSION}_darwin_amd64`;
+  }
+  throw new Error(`Unsupported platform: ${platform}/${arch}`);
+}
+
+// Exported for tests: the emitted shell is only validated by running it
+// through `bash -n`, and buildArgv() resolves a release over the network for
+// update-self, which a syntax test has no business doing.
+export const COMMANDS: InstallerCommand[] = [
   {
     // Freeform shell for the admin-only Terminal settings page. Runs as the
     // backend user — same trust boundary as that user's SSH session. Listed
@@ -70,16 +108,17 @@ const COMMANDS: InstallerCommand[] = [
       'bash',
       '-lc',
       `set -eo pipefail
-echo "Checking GitHub for the latest Basis release..."
-LATEST=$(curl -fsSL https://api.github.com/repos/Springdale-Robotics/basis/releases \\
-  | grep -oE '"browser_download_url": ?"[^"]+basis-[^"]+\\.tar\\.gz"' \\
-  | head -1 \\
-  | sed -E 's/.*"(.+)"/\\1/')
+# TARBALL_URL / EXPECTED_VERSION / CURRENT_VERSION are injected by buildArgv,
+# resolved server-side by the SAME semver logic the update-check endpoint uses
+# (github-release.ts). The updater no longer greps GitHub's array order itself,
+# so the "Update to vX" button and what actually installs can't diverge.
+echo "Installing Basis $EXPECTED_VERSION (resolved by the server; currently on $CURRENT_VERSION)..."
+LATEST="$TARBALL_URL"
 if [ -z "$LATEST" ]; then
-  echo "Could not find a release tarball. Aborting."
+  echo "No release tarball URL was provided. Aborting."
   exit 1
 fi
-echo "Latest tarball: $LATEST"
+echo "Tarball: $LATEST"
 
 TMPDIR=$(mktemp -d)
 trap 'rm -rf "$TMPDIR"' EXIT
@@ -101,11 +140,32 @@ echo "Extracting..."
 tar -xzf "$TMPDIR/release.tar.gz" -C "$TMPDIR"
 EXTRACTED=$(ls -d "$TMPDIR"/basis-* | head -1)
 NEW_VERSION=$(cat "$EXTRACTED/VERSION")
+
+# Defense in depth (the server already resolved + guarded this):
+# 1) the downloaded tarball must be the version the server resolved, and
+# 2) never downgrade — sort -V puts the lower version first.
+if [ "$NEW_VERSION" != "$EXPECTED_VERSION" ]; then
+  echo "Downloaded tarball is version $NEW_VERSION but the server resolved $EXPECTED_VERSION. Aborting before any change."
+  exit 1
+fi
+if [ "$CURRENT_VERSION" != "dev" ] && [ "$NEW_VERSION" != "$CURRENT_VERSION" ] \\
+   && [ "$(printf '%s\\n%s\\n' "$NEW_VERSION" "$CURRENT_VERSION" | sort -V | head -1)" = "$NEW_VERSION" ]; then
+  echo "Refusing to downgrade from $CURRENT_VERSION to $NEW_VERSION."
+  exit 1
+fi
 DEST="/opt/basis/versions/$NEW_VERSION"
 echo "Staging version $NEW_VERSION at $DEST"
 mkdir -p "/opt/basis/versions"
 rm -rf "$DEST"
 mv "$EXTRACTED" "$DEST"
+
+# Delete old version folders (#128), keeping the running version (the rollback
+# target) and the one just staged. Runs the new release's script as this user,
+# who owns the folders. Never fails the update.
+PRUNE="$DEST/backend/deploy/native/prune-old-versions.sh"
+if [ -f "$PRUNE" ]; then
+  bash "$PRUNE" /opt/basis/current "$NEW_VERSION" || echo "Old versions: cleanup failed; continuing."
+fi
 
 # Runtime-downloaded binaries (cloudflared) live in the persistent
 # /opt/basis/bin, not the version dir — otherwise this update orphans the
@@ -165,6 +225,8 @@ echo "Running database migrations..."
 npm run db:migrate
 
 echo "Swapping current symlink atomically..."
+# Record where current points BEFORE the swap so the watchdog can roll back to it.
+PREV_TARGET=$(readlink /opt/basis/current 2>/dev/null || true)
 ln -sfn "versions/$NEW_VERSION" /opt/basis/current.new
 mv -T /opt/basis/current.new /opt/basis/current
 
@@ -189,10 +251,57 @@ echo "  (Connection to this terminal will drop when the service restarts.)"
 # aborted attempt does not make the restart fail with "start request repeated
 # too quickly"; the true-fallbacks cover older installs whose sudoers predates
 # that rule. Then the parser sidecar best-effort, then the critical units last.
-setsid bash -c 'sleep 3 && { sudo systemctl reset-failed basis basis-worker || true; } && { sudo systemctl restart basis-ingredient-parser || true; } && sudo systemctl restart basis basis-worker' </dev/null >/dev/null 2>&1 &
+# Prefer the health-checking watchdog (restarts, then auto-reverts the symlink
+# to PREV_TARGET if the new version never becomes healthy). Fall back to the
+# plain detached restart if this release predates the watchdog script.
+WATCHDOG="$DEST/backend/deploy/native/post-update-watchdog.sh"
+
+# Try to refresh the stable copy the systemd unit execs. On a box set up by
+# install.sh that copy is root-owned, because the unit runs it as root, so this
+# user can't replace it and watchdog changes only arrive by re-running
+# install.sh. That is deliberate: a file this user could rewrite must not run
+# as root. Anything that has to reach existing boxes through the Update button
+# belongs in this script, not the watchdog.
+if [ -f "$WATCHDOG" ]; then
+  if cp "$WATCHDOG" /opt/basis/post-update-watchdog.sh 2>/dev/null; then
+    chmod 0755 /opt/basis/post-update-watchdog.sh 2>/dev/null || true
+  else
+    echo "Keeping the installed post-update watchdog (root-owned; install.sh updates it)."
+  fi
+fi
+
+# Hand the watchdog its arguments. Written to a temp file and moved into place
+# so the unit can never read a half-written file.
+{ echo "BASIS_PREV_TARGET=$PREV_TARGET"; echo "BASIS_NEW_VERSION=$NEW_VERSION"; } > /opt/basis/post-update.env.tmp 2>/dev/null || true
+mv -f /opt/basis/post-update.env.tmp /opt/basis/post-update.env 2>/dev/null || true
+
+# Preferred path: start the watchdog as its own systemd unit. That puts it in
+# its OWN cgroup, so restarting basis.service cannot kill it. Everything we
+# tried before ran inside basis.service's cgroup -- setsid gives a new session,
+# not a new cgroup -- so systemd tore the watchdog down mid-restart:
+# basis-worker never came back and the health check and rollback never ran.
+# --no-block returns immediately, leaving the work to PID 1.
+#
+# Attempt-and-fallback rather than probing for the unit file: a box that has run
+# the newer install.sh gets the unit, one that has not falls through to the
+# legacy path automatically.
+if sudo systemctl start --no-block basis-post-update.service 2>/dev/null; then
+  echo "Handed off to basis-post-update.service (own cgroup, survives the restart)."
+elif [ -f "$WATCHDOG" ]; then
+  echo "basis-post-update.service not installed -- using the legacy detached watchdog."
+  echo "Run backend/deploy/native/install.sh once on this box to enable the reliable path."
+  setsid bash "$WATCHDOG" "$PREV_TARGET" "$NEW_VERSION" </dev/null >/dev/null 2>&1 &
+else
+  # Last resort. Worker FIRST, basis LAST: this runs inside basis.service's
+  # cgroup, so restarting basis kills this shell -- anything queued after it
+  # never happens. The old order restarted basis first and left the worker on
+  # stale code every single update. Do not "tidy" this back into one command.
+  setsid bash -c 'sleep 3 && { sudo systemctl reset-failed basis basis-worker || true; } && { sudo systemctl restart basis-ingredient-parser || true; } && sudo systemctl restart basis-worker && sudo systemctl restart basis' </dev/null >/dev/null 2>&1 &
+fi
 echo "Update complete — now at $NEW_VERSION"
-echo "Roll back if needed: point /opt/basis/current at the previous version,"
-echo "restore $SNAPSHOT, then 'sudo systemctl restart basis basis-worker'."
+echo "A health watchdog will auto-roll back the code to the previous version if"
+echo "this one fails to come up. If a bad migration is the cause, also restore"
+echo "$SNAPSHOT, then 'sudo systemctl restart basis basis-worker'."
 `,
     ],
   },
@@ -251,15 +360,79 @@ echo "Once signed in, return here and click 'Check again'."`,
       }
     },
   },
+  {
+    id: 'install-frpc',
+    description: 'Download the frpc tunnel client (Basis Remote) into the app\'s local bin.',
+    argv: [
+      'bash',
+      '-lc',
+      // Resolved at spawn time below — see buildArgv.
+      '__FRPC_INSTALL_PLACEHOLDER__',
+    ],
+    postCheck: async () => {
+      try {
+        const stat = await fs.stat(FRPC_LOCAL_PATH);
+        return stat.isFile();
+      } catch {
+        return false;
+      }
+    },
+  },
+  {
+    id: 'ollama',
+    description: 'Install Ollama (local AI model runtime)',
+    // `bash -lc` so the curl|sh install works as it does for the other
+    // shell-piped installers here.
+    argv: ['bash', '-lc', 'curl -fsSL https://ollama.com/install.sh | sh'],
+    postCheck: async () => {
+      const { isReachable } = await import('../llm/ollama-client.js');
+      return isReachable();
+    },
+  },
 ];
 
 /**
  * Resolve any per-runtime placeholders in the command. Returns a fresh argv;
  * the original allowlist entry is never mutated.
  */
-export async function buildArgv(id: string): Promise<[string, ...string[]]> {
+export async function buildArgv(
+  id: string,
+  opts?: { prerelease?: boolean },
+): Promise<[string, ...string[]]> {
   const cmd = COMMANDS.find((c) => c.id === id);
   if (!cmd) throw new Error(`Unknown installer: ${id}`);
+
+  if (id === 'shell-bash' && !config.ENABLE_ADMIN_TERMINAL) {
+    throw new Error('The admin terminal is disabled (ENABLE_ADMIN_TERMINAL=false)');
+  }
+
+  if (id === 'update-self') {
+    // Resolve the target release HERE, server-side, with the same semver +
+    // prerelease logic as GET /install/version — then inject the resolved
+    // tarball URL and versions into the script. The URL is never client-
+    // supplied (no injection surface); the client only chooses the
+    // prerelease preference, matching what the Updates page showed.
+    const current = await getAppVersion();
+    const includePrerelease = opts?.prerelease !== false; // default true, matches /version
+    const resolved = await resolveLatestRelease(includePrerelease);
+    if (!resolved || !resolved.tarballUrl) {
+      throw new Error('No installable Basis release found on GitHub (no .tar.gz asset).');
+    }
+    // Downgrade/no-op guard mirrors the UI's updateAvailable check, so the
+    // button and the actual install agree on "is there something newer".
+    if (current !== 'dev' && compareVersions(resolved.version, current) <= 0) {
+      throw new Error(
+        `Already on the latest version (installed ${current}, latest ${resolved.version}). Refusing to reinstall or downgrade.`,
+      );
+    }
+    const header =
+      [
+        `TARBALL_URL=${shSingleQuote(resolved.tarballUrl)}`,
+        `EXPECTED_VERSION=${shSingleQuote(resolved.version)}`,
+        `CURRENT_VERSION=${shSingleQuote(current)}`,
+      ].join('\n') + '\n';
+    return ['bash', '-lc', header + cmd.argv[2]];
+  }
 
   if (id === 'install-cloudflared') {
     await ensureBinDir();
@@ -290,11 +463,53 @@ echo "Installed cloudflared to ${target}"
     return ['bash', '-lc', script];
   }
 
+  if (id === 'install-frpc') {
+    await ensureBinDir();
+    const asset = frpAsset(process.platform, process.arch);
+    const base = `https://github.com/fatedier/frp/releases/download/v${FRP_VERSION}`;
+    const target = FRPC_LOCAL_PATH;
+
+    // Unlike the cloudflared entry, frp publishes per-release checksums —
+    // verify them and refuse an unverified binary (same stance as update-self).
+    const script = `set -eo pipefail
+echo "Downloading ${asset}.tar.gz from frp v${FRP_VERSION} GitHub release..."
+TMPDIR=$(mktemp -d)
+trap 'rm -rf "$TMPDIR"' EXIT
+curl -fL "${base}/${asset}.tar.gz" -o "$TMPDIR/frp.tar.gz"
+echo "Verifying checksum against the published frp_sha256_checksums.txt..."
+curl -fsSL "${base}/frp_sha256_checksums.txt" -o "$TMPDIR/checksums.txt"
+EXPECTED=$(grep "  ${asset}.tar.gz\$" "$TMPDIR/checksums.txt" | awk '{print $1}')
+if [ -z "$EXPECTED" ]; then
+  echo "No published checksum for ${asset}.tar.gz — refusing to install unverified binary."
+  exit 1
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL=$(sha256sum "$TMPDIR/frp.tar.gz" | awk '{print $1}')
+else
+  ACTUAL=$(shasum -a 256 "$TMPDIR/frp.tar.gz" | awk '{print $1}')
+fi
+if [ "$EXPECTED" != "$ACTUAL" ]; then
+  echo "Checksum mismatch (expected $EXPECTED, got $ACTUAL). Aborting."
+  exit 1
+fi
+echo "Checksum OK."
+tar -xzf "$TMPDIR/frp.tar.gz" -C "$TMPDIR"
+mkdir -p "${LOCAL_BIN_DIR}"
+mv "$TMPDIR/${asset}/frpc" "${target}"
+chmod +x "${target}"
+echo "Installed frpc to ${target}"
+"${target}" -v`;
+
+    return ['bash', '-lc', script];
+  }
+
   return cmd.argv;
 }
 
 export function listAvailableInstallers(): Array<{ id: string; description: string }> {
-  return COMMANDS.map(({ id, description }) => ({ id, description }));
+  return COMMANDS.filter(
+    (c) => c.id !== 'shell-bash' || config.ENABLE_ADMIN_TERMINAL
+  ).map(({ id, description }) => ({ id, description }));
 }
 
 export async function runPostCheck(id: string): Promise<boolean | undefined> {

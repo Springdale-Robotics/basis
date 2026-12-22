@@ -1,6 +1,6 @@
 import { useState, useCallback, useEffect } from 'react';
 import { useQueryClient, useMutation, useQuery } from '@tanstack/react-query';
-import { Upload, Link, FileText, Check, X, ChevronRight, Loader2, AlertCircle, AlertTriangle, Info, FileUp, Camera } from 'lucide-react';
+import { Upload, Link, FileText, Check, X, ChevronRight, Loader2, AlertCircle, AlertTriangle, Info, FileUp, Camera, RefreshCw, Table, Download } from 'lucide-react';
 import {
   Dialog,
   DialogContent,
@@ -18,20 +18,24 @@ import { Progress } from '@/components/ui/progress';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { recipesApi, type IngredientMatch, type ImportSession, type ParsedRecipe, type ParseMethod } from '@/api/recipes';
-import { imageParseApi } from '@/api/image-parse';
-import { formatOcrForEditing } from '@/lib/recipe-utils';
+import { imageParseApi, type ParsedContent } from '@/api/image-parse';
+import { combinePagesForEditing } from '@/lib/recipe-utils';
 import { inventoryApi } from '@/api/inventory';
 import { cn } from '@/lib/utils';
+import { getErrorMessage } from '@/lib/api-error';
+import { LoadingSpinner } from '@/components/shared/LoadingSpinner';
 import { IngredientMatchRow } from './IngredientMatchRow';
 import { BulkIngredientActions } from './BulkIngredientActions';
 import { BulkImportRecipeDialog } from './BulkImportRecipeDialog';
+import { ReconcileIngredientsDialog } from '@/components/recipes/ReconcileIngredientsDialog';
+import { QuantityInput } from '@/components/recipes/QuantityInput';
+import { useIngredientReconciliation } from '@/hooks/useIngredientReconciliation';
 import { useInventoryTier } from '@/hooks/useInventoryTier';
-import { useCategories } from '@/hooks/useCategories';
 import { Checkbox } from '@/components/ui/checkbox';
-import { Combobox, type ComboboxOption } from '@/components/ui/combobox';
-import { getItemIcon } from '@/lib/inventory-constants';
+import { FileSourcePicker } from '@/components/shared/FileSourcePicker';
+import { useDirtyCloseGuard } from '@/hooks/useDirtyCloseGuard';
 
-type ImportStep = 'source' | 'review' | 'ingredients' | 'quick-catalog' | 'confirm';
+type ImportStep = 'source' | 'review' | 'ingredients' | 'confirm';
 
 interface ImportRecipeDialogProps {
   open: boolean;
@@ -80,7 +84,6 @@ function getParseStatus(method: ParseMethod | undefined, confidence: number | un
 
 export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, onBatchTransition }: ImportRecipeDialogProps) {
   const { isAdvanced } = useInventoryTier();
-  const { categories } = useCategories();
   const [step, setStep] = useState<ImportStep>('source');
   // When the user picks multiple files we render the batch flow inline
   // inside this same dialog instead of opening a separate one. The optional
@@ -97,19 +100,7 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
     setBatchMode(true);
   };
 
-  // Fetch existing inventory items for "link to existing" option
-  const { data: existingItemsData } = useQuery({
-    queryKey: ['inventory', 'items'],
-    queryFn: () => inventoryApi.getItems({}),
-    enabled: open,
-  });
-  const existingItems = existingItemsData?.items || [];
-  const existingItemOptions: ComboboxOption[] = existingItems.map(item => ({
-    value: item.id,
-    label: item.name,
-    icon: <span>{getItemIcon(item)}</span>,
-  }));
-  const [sourceType, setSourceType] = useState<'url' | 'pdf' | 'text' | 'file' | 'image'>(defaultTab || 'text');
+  const [sourceType, setSourceType] = useState<'url' | 'pdf' | 'text' | 'file' | 'image' | 'spreadsheet'>(defaultTab || 'text');
 
   // Sync tab when dialog opens
   useEffect(() => {
@@ -122,9 +113,24 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
   const [sessionId, setSessionId] = useState<string | null>(null);
   // Image scan state
   const [imageParseSessionId, setImageParseSessionId] = useState<string | null>(null);
+  /**
+   * Every scan behind the text in the review box, in the order captured.
+   * The single id above is overwritten per photo, so the back of a card would
+   * otherwise be forgotten — and the back is where the method usually is.
+   */
+  const [imageParseSessionIds, setImageParseSessionIds] = useState<string[]>([]);
   const [imageProcessing, setImageProcessing] = useState(false);
   const [imageError, setImageError] = useState<string | null>(null);
   const [imageRawText, setImageRawText] = useState<string | null>(null);
+  const [imagePickerOpen, setImagePickerOpen] = useState(false);
+  /**
+   * Photos added but not yet committed to a reading. More than one is
+   * ambiguous — the front and back of one card, or several different cards —
+   * and only the user knows which, so we ask rather than guess.
+   */
+  const [pendingPhotos, setPendingPhotos] = useState<File[]>([]);
+  const [spreadsheetPickerOpen, setSpreadsheetPickerOpen] = useState(false);
+  const [imagePageProgress, setImagePageProgress] = useState<{ done: number; total: number } | null>(null);
   const [pdfFileName, setPdfFileName] = useState<string | null>(null);
   const [pdfBase64, setPdfBase64] = useState<string | null>(null);
   const [pdfError, setPdfError] = useState<string | null>(null);
@@ -140,22 +146,6 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
     ingredients?: Array<{ name: string; quantity?: number; unit?: string; notes?: string }>;
     instructions?: string[];
   }>({});
-
-  // Quick catalog state (Basic mode)
-  interface CatalogSuggestion {
-    originalName: string;
-    suggestedName: string;
-    editedName: string;
-    category?: string;
-    similarExisting?: string;
-    /** 'create' = make new item, 'link' = link to existing item */
-    action: 'create' | 'link';
-    /** If action='link', the existing item ID to link to */
-    linkedItemId?: string;
-    linkedItemName?: string;
-  }
-  const [catalogSuggestions, setCatalogSuggestions] = useState<CatalogSuggestion[]>([]);
-  const [isCreatingItems, setIsCreatingItems] = useState(false);
 
   // Preview state for URL/text parsing
   const [previewRecipe, setPreviewRecipe] = useState<ParsedRecipe | null>(null);
@@ -177,6 +167,8 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
   // URL preview mutation
   const previewUrlMutation = useMutation({
     mutationFn: () => recipesApi.parseUrl(sourceUrl),
+    // Errors render inline below the URL field; skip the global toast.
+    meta: { silenceError: true },
     onSuccess: (data) => {
       setPreviewRecipe(data.parsedRecipe);
       setParseMethod(data.parseMethod);
@@ -205,6 +197,9 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
           sourceType: 'text',
           sourceData: imageRawText,
           rawText: imageRawText,
+          // So the recipe keeps the photographs it was read from — for a
+          // handwritten card they are the only copy.
+          imageSessionIds: imageParseSessionIds,
         });
       }
       if (sourceType === 'file' && previewRecipe) {
@@ -233,8 +228,10 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
         });
       }
       const sourceData = sourceType === 'url' ? sourceUrl : rawText;
+      // A spreadsheet never reaches here — picking one hands straight over to
+      // the bulk flow — but the source enum has no room for it either way.
       return recipesApi.startImport({
-        sourceType: sourceType === 'file' ? 'text' : sourceType,
+        sourceType: sourceType === 'file' || sourceType === 'spreadsheet' ? 'text' : sourceType,
         sourceData,
         rawText: sourceType === 'text' ? rawText : undefined,
       });
@@ -247,18 +244,14 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
 
   // Update matches mutation
   const updateMatchesMutation = useMutation({
-    mutationFn: (updates: Array<{ parsedName: string; matchedItemId?: string; matchedItemName?: string }>) =>
-      recipesApi.updateImportMatches(sessionId!, updates),
+    mutationFn: (updates: Array<{
+      parsedName: string;
+      matchedItemId?: string;
+      matchedItemName?: string;
+      modifiedUnit?: string;
+      confirmed?: boolean;
+    }>) => recipesApi.updateImportMatches(sessionId!, updates),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['import-session', sessionId] });
-    },
-  });
-
-  // Rematch mutation
-  const rematchMutation = useMutation({
-    mutationFn: () => recipesApi.rematchIngredients(sessionId!),
-    onSuccess: (data) => {
-      setIngredientMatches(data.matches);
       queryClient.invalidateQueries({ queryKey: ['import-session', sessionId] });
     },
   });
@@ -266,61 +259,14 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
   // Confirm import mutation
   const confirmMutation = useMutation({
     mutationFn: async () => {
-      // Step 1: Create new items from catalog suggestions
-      const toCreate = catalogSuggestions.filter(s => s.action === 'create' && s.editedName.trim());
-      if (toCreate.length > 0) {
-        const items = toCreate.map(s => ({
-          name: s.editedName.trim(),
-          category: s.category,
-          defaultUnit: 'pieces',
-        }));
-        const result = await inventoryApi.batchCreateItems({ items });
-
-        if (result?.items) {
-          const nameToId: Record<string, string> = {};
-          for (const item of result.items) {
-            nameToId[item.name.toLowerCase()] = item.id;
-          }
-
-          // Update ingredient matches with created item IDs
-          for (const suggestion of toCreate) {
-            const itemId = nameToId[suggestion.editedName.trim().toLowerCase()];
-            if (itemId) {
-              const matchIdx = ingredientMatches.findIndex(m => m.parsedName === suggestion.originalName);
-              if (matchIdx >= 0) {
-                ingredientMatches[matchIdx] = {
-                  ...ingredientMatches[matchIdx],
-                  matchedItemId: itemId,
-                  matchedItemName: suggestion.editedName.trim(),
-                  matchStatus: 'manual',
-                };
-              }
-            }
-          }
-        }
-      }
-
-      // Step 2: Apply "link to existing" matches
-      const toLink = catalogSuggestions.filter(s => s.action === 'link' && s.linkedItemId);
-      for (const suggestion of toLink) {
-        const matchIdx = ingredientMatches.findIndex(m => m.parsedName === suggestion.originalName);
-        if (matchIdx >= 0) {
-          ingredientMatches[matchIdx] = {
-            ...ingredientMatches[matchIdx],
-            matchedItemId: suggestion.linkedItemId!,
-            matchedItemName: suggestion.linkedItemName || '',
-            matchStatus: 'manual',
-          };
-        }
-      }
-
-      // Step 3: Save all matches to session
-      if (sessionId && (toCreate.length > 0 || toLink.length > 0)) {
+      // Persist whatever linking the user did, then create the recipe.
+      if (sessionId && ingredientMatches.length > 0) {
         await recipesApi.updateImportMatches(sessionId, ingredientMatches.map(m => ({
           parsedName: m.parsedName,
           matchedItemId: m.matchedItemId,
           matchedItemName: m.matchedItemName,
           modifiedUnit: m.modifiedUnit,
+          confirmed: m.matchStatus === 'manual',
         })));
       }
 
@@ -336,11 +282,16 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
     },
   });
 
-  // Quick create item mutation
+  // Quick create item mutation (per-row "Create & Link" form)
   const createItemMutation = useMutation({
     mutationFn: inventoryApi.quickCreateItem,
     onSuccess: () => {
+      // Sibling rows cache their suggestions by ingredient name, so without
+      // this an item created for one row stays invisible to the others and
+      // the user creates it again a few rows later.
       queryClient.invalidateQueries({ queryKey: ['inventory-items'] });
+      queryClient.invalidateQueries({ queryKey: ['inventory'] });
+      queryClient.invalidateQueries({ queryKey: ['ingredient-suggestions'] });
     },
   });
 
@@ -352,16 +303,19 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
     setSessionId(null);
     setIngredientMatches([]);
     setImportedCatalogItems({});
-    setCatalogSuggestions([]);
     setOverrides({});
     setPreviewRecipe(null);
     setParseMethod(undefined);
     setParseConfidence(undefined);
     setParseWarnings([]);
     setImageParseSessionId(null);
+    setImageParseSessionIds([]);
     setImageProcessing(false);
     setImageError(null);
     setImageRawText(null);
+    setImagePickerOpen(false);
+    setPendingPhotos([]);
+    setImagePageProgress(null);
     setPdfFileName(null);
     setPdfBase64(null);
     setPdfError(null);
@@ -369,6 +323,26 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
     setBatchInitialFiles(undefined);
     onOpenChange(false);
   }, [onOpenChange, defaultTab]);
+
+  // Closing mid-import wipes a whole reviewed multi-step session. Guard the
+  // Escape / outside-click / X paths once the user is past the source step or
+  // has produced preview/OCR/PDF state worth keeping. A pristine source step
+  // still closes freely. Successful imports close via handleClose directly.
+  const hasImportProgress =
+    step !== 'source' ||
+    batchMode ||
+    !!sessionId ||
+    !!previewRecipe ||
+    imageRawText !== null ||
+    imageProcessing ||
+    !!pdfBase64;
+
+  const { requestClose, confirmDialog } = useDirtyCloseGuard({
+    isDirty: hasImportProgress,
+    onDiscard: handleClose,
+    title: 'Discard this import?',
+    description: 'Your progress on this recipe import will be lost.',
+  });
 
   const handlePreview = useCallback(() => {
     if (sourceType === 'url') {
@@ -404,7 +378,7 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
       setPdfBase64(btoa(binary));
       setPdfFileName(file.name);
     } catch (err) {
-      setPdfError(err instanceof Error ? err.message : 'Failed to read PDF');
+      setPdfError(getErrorMessage(err, 'Failed to read PDF'));
     }
   }, []);
 
@@ -464,48 +438,89 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
     e.target.value = '';
   }, []);
 
-  const handleImageUpload = useCallback(async (file: File) => {
+  /**
+   * Upload one photo and wait for the OCR session to settle, returning what
+   * was read. Split out of the single-photo handler so a recipe photographed
+   * across several pages can run the same path per page and combine the
+   * results.
+   */
+  const ocrOnePhoto = useCallback(async (file: File) => {
+    const { sessionId: imgSessionId } = await imageParseApi.uploadImage(file, 'recipe', undefined, 'accurate');
+    setImageParseSessionId(imgSessionId);
+    setImageParseSessionIds(prev => [...prev, imgSessionId]);
+
+    // Generous because a cold model load dominates: Ollama evicts after five
+    // idle minutes and reloading a 5.5GB vision model off disk takes about
+    // two, so the first scan after a quiet spell pays that before any
+    // inference starts. At three minutes the client gave up while the backend
+    // was still working and would have succeeded.
+    const maxWaitMs = 300000; // 5 minutes
+    const startTime = Date.now();
+    let delay = 1000;
+
+    while (Date.now() - startTime < maxWaitMs) {
+      await new Promise(resolve => setTimeout(resolve, delay));
+      const { session } = await imageParseApi.getSession(imgSessionId);
+
+      if (session.status === 'review') {
+        // An empty read is a failure, not an empty success — the provider now
+        // reports why (usually the image was too large for available VRAM).
+        if (!session.rawText && !session.parsedContent) {
+          throw new Error(session.parseWarnings?.[0] ?? 'No text could be read from that photo.');
+        }
+        return {
+          rawText: session.rawText ?? '',
+          parsedContent: session.parsedContent ?? null,
+          warnings: session.parseWarnings ?? [],
+        };
+      }
+
+      if (session.status === 'failed') {
+        // No "try a clearer photo" default: the backend records the real
+        // reason, and guessing at the photo sent people off retaking cards
+        // when the fault was ours.
+        throw new Error(session.parseWarnings?.[0] ?? 'The photo could not be read.');
+      }
+
+      delay = Math.min(delay * 1.5, 5000);
+    }
+
+    throw new Error('Image processing timed out. Please try again.');
+  }, []);
+
+  /**
+   * Read one or more photos as a SINGLE recipe — the front and back of a
+   * recipe card, or a page that spills over. Pages are read in the order they
+   * were added and their text concatenated, then formatted once so the review
+   * box has one set of section headings rather than one per page.
+   */
+  const handlePhotosAsOneRecipe = useCallback(async (files: File[]) => {
     setImageProcessing(true);
     setImageError(null);
     setImageRawText(null);
+    setImageParseSessionIds([]);
+    setImagePageProgress(files.length > 1 ? { done: 0, total: files.length } : null);
 
     try {
-      // Upload image to the image-parse service
-      const { sessionId: imgSessionId } = await imageParseApi.uploadImage(file, 'recipe', undefined, 'accurate');
-      setImageParseSessionId(imgSessionId);
-
-      // Poll until processing is complete
-      const maxWaitMs = 180000; // 3 minutes
-      const startTime = Date.now();
-      let delay = 1000;
-
-      while (Date.now() - startTime < maxWaitMs) {
-        await new Promise(resolve => setTimeout(resolve, delay));
-        const { session: imgSession } = await imageParseApi.getSession(imgSessionId);
-
-        if (imgSession.status === 'review') {
-          // Build editable text with clear section headers from structured data
-          // so the user can see and fix any misplaced content before CRF parsing
-          const editableText = formatOcrForEditing(imgSession.rawText, imgSession.parsedContent);
-          setImageRawText(editableText);
-          setParseWarnings(imgSession.parseWarnings || []);
-          setImageProcessing(false);
-          return;
-        }
-
-        if (imgSession.status === 'failed') {
-          throw new Error('Image processing failed. Try a clearer photo.');
-        }
-
-        delay = Math.min(delay * 1.5, 5000);
+      const pages: Array<{ rawText: string; parsedContent: ParsedContent | null; warnings: string[] }> = [];
+      for (const [index, file] of files.entries()) {
+        pages.push(await ocrOnePhoto(file));
+        setImagePageProgress(files.length > 1 ? { done: index + 1, total: files.length } : null);
       }
 
-      throw new Error('Image processing timed out. Please try again.');
+      setImageRawText(combinePagesForEditing(pages));
+      setParseWarnings([...new Set(pages.flatMap(p => p.warnings))]);
+      // Only now. Held until the read succeeds so a failure leaves the photos
+      // in place to retry — clearing them up front is what turned every
+      // backend hiccup into "go and photograph the card again".
+      setPendingPhotos([]);
     } catch (e) {
-      setImageError(e instanceof Error ? e.message : 'Failed to process image');
+      setImageError(getErrorMessage(e, 'Failed to process image'));
+    } finally {
       setImageProcessing(false);
+      setImagePageProgress(null);
     }
-  }, []);
+  }, [ocrOnePhoto]);
 
   const handleMatchUpdate = useCallback((parsedName: string, matchedItemId?: string, matchedItemName?: string, unit?: string) => {
     setIngredientMatches(prev =>
@@ -559,6 +574,10 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
       matchedItemId: m.matchedItemId,
       matchedItemName: m.matchedItemName,
       modifiedUnit: m.modifiedUnit,
+      // Every row gets posted, but only the ones the user acted on are marked
+      // as their choice. handleMatchUpdate sets 'manual' when they pick, link
+      // or create; rows left as the matcher found them stay 'matched'.
+      confirmed: m.matchStatus === 'manual',
     }));
     updateMatchesMutation.mutate(updates);
     setStep('confirm');
@@ -582,21 +601,17 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
     );
   }, []);
 
+  const reconciliation = useIngredientReconciliation(
+    handleMatchUpdate,
+    useCallback((warnings: string[]) => setParseWarnings(prev => [...prev, ...warnings]), []),
+  );
+
+  // Create every unmatched ingredient as an item — after checking whether any
+  // of them are things the household already stocks under another name. The
+  // check is invisible when there is nothing to settle.
   const handleCreateAllUnmatched = useCallback(async () => {
-    const unmatched = ingredientMatches.filter(m => !m.matchedItemId);
-    for (const match of unmatched) {
-      try {
-        const result = await handleCreateNewItem(match.parsedName, match.parsedUnit);
-        handleMatchUpdate(match.parsedName, result.itemId, result.itemName);
-      } catch {
-        // Continue with next item on error
-      }
-    }
-    // Rematch to pick up new items
-    if (sessionId) {
-      rematchMutation.mutate();
-    }
-  }, [ingredientMatches, handleCreateNewItem, handleMatchUpdate, sessionId, rematchMutation]);
+    await reconciliation.begin(ingredientMatches.filter(m => !m.matchedItemId));
+  }, [ingredientMatches, reconciliation]);
 
   const handleSkipAllUnmatched = useCallback(() => {
     // Nothing to do - unmatched items will be imported without inventory links
@@ -628,10 +643,25 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
   const currentWarnings = parseWarnings.length > 0 ? parseWarnings : (session?.parseWarnings ?? []);
   const currentParseMethod = parseMethod ?? session?.parseMethod;
 
+  // What's actually about to be saved, whichever tier the household is on.
+  const confirmIngredientCount =
+    overrides.ingredients?.length ??
+    session?.parsedRecipe?.ingredients?.length ??
+    previewRecipe?.ingredients?.length ??
+    0;
+  const linkedCount = ingredientMatches.filter(m => m.matchedItemId).length;
+
   if (batchMode) {
     return (
-      <Dialog open={open} onOpenChange={handleClose}>
-        <DialogContent className="max-w-2xl max-h-[90vh] flex flex-col overflow-hidden">
+      <>
+      {confirmDialog}
+      <Dialog
+        open={open}
+        onOpenChange={(o) => {
+          if (!o) requestClose();
+        }}
+      >
+        <DialogContent className="sm:max-w-2xl max-h-[90vh] flex flex-col overflow-hidden">
           <DialogHeader className="flex-shrink-0">
             <DialogTitle>Import Recipes</DialogTitle>
           </DialogHeader>
@@ -646,12 +676,23 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
           />
         </DialogContent>
       </Dialog>
+      </>
     );
   }
 
   return (
-    <Dialog open={open} onOpenChange={handleClose}>
-      <DialogContent className="max-w-2xl max-h-[90vh] flex flex-col overflow-hidden">
+    <>
+    {confirmDialog}
+    {reconciliation.dialogProps && (
+      <ReconcileIngredientsDialog {...reconciliation.dialogProps} />
+    )}
+    <Dialog
+      open={open}
+      onOpenChange={(o) => {
+        if (!o) requestClose();
+      }}
+    >
+      <DialogContent className="sm:max-w-2xl max-h-[90vh] flex flex-col overflow-hidden">
         <DialogHeader className="flex-shrink-0">
           <DialogTitle>Import Recipe</DialogTitle>
         </DialogHeader>
@@ -687,7 +728,7 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
                 setImageError(null);
                 setImageRawText(null);
               }}>
-                <TabsList className="grid w-full grid-cols-5">
+                <TabsList className="grid w-full grid-cols-6">
                   <TabsTrigger value="text">
                     <FileText className="mr-2 h-4 w-4" />
                     Paste Text
@@ -708,7 +749,61 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
                     <Upload className="mr-2 h-4 w-4" />
                     Upload PDF
                   </TabsTrigger>
+                  <TabsTrigger value="spreadsheet">
+                    <Table className="mr-2 h-4 w-4" />
+                    Spreadsheet
+                  </TabsTrigger>
                 </TabsList>
+
+                {/* A whole collection at once. The file is handed to the bulk
+                    flow, which is where reviewing many recipes already lives —
+                    there is nothing single-recipe about a spreadsheet. */}
+                <TabsContent value="spreadsheet" className="mt-4">
+                  <div className="space-y-3">
+                    <div className="space-y-1">
+                      <Label>Import a whole collection</Label>
+                      <p className="text-sm text-muted-foreground">
+                        One recipe per row. Put each ingredient and each step on its own line
+                        inside the cell — in Excel and Google Sheets that&apos;s Alt+Enter.
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
+                      <Button asChild type="button" variant="outline" size="sm">
+                        <a href="/basis-recipes-template.xlsx" download>
+                          <Download className="mr-2 h-4 w-4" />
+                          Excel template
+                        </a>
+                      </Button>
+                      <Button asChild type="button" variant="outline" size="sm">
+                        <a href="/basis-recipes-template.csv" download>
+                          <Download className="mr-2 h-4 w-4" />
+                          CSV template
+                        </a>
+                      </Button>
+                    </div>
+
+                    <Button
+                      type="button"
+                      className="w-full"
+                      onClick={() => setSpreadsheetPickerOpen(true)}
+                    >
+                      <Table className="mr-2 h-4 w-4" />
+                      Upload filled-in template
+                    </Button>
+
+                    <FileSourcePicker
+                      open={spreadsheetPickerOpen}
+                      onOpenChange={setSpreadsheetPickerOpen}
+                      onSelect={(files) => {
+                        if (files.length > 0) enterBatchMode(files);
+                      }}
+                      accept=".xlsx,.xls,.csv"
+                      title="Upload your filled-in template"
+                      description="One recipe per row, using the Basis template."
+                    />
+                  </div>
+                </TabsContent>
 
                 <TabsContent value="text" className="mt-4">
                   <div className="space-y-2">
@@ -762,9 +857,7 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
                       <Alert variant="destructive">
                         <AlertCircle className="h-4 w-4" />
                         <AlertDescription>
-                          {previewUrlMutation.error instanceof Error
-                            ? previewUrlMutation.error.message
-                            : 'Failed to fetch recipe from URL'}
+                          {getErrorMessage(previewUrlMutation.error)}
                         </AlertDescription>
                       </Alert>
                     )}
@@ -804,10 +897,14 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
                   <div className="space-y-4">
                     {imageProcessing ? (
                       <div className="border-2 border-dashed rounded-lg p-8 text-center space-y-4">
-                        <Loader2 className="h-12 w-12 mx-auto text-primary animate-spin" />
-                        <p className="text-sm font-medium">Processing image...</p>
+                        <LoadingSpinner className="h-12 w-12 mx-auto text-primary" />
+                        <p className="text-sm font-medium">
+                          {imagePageProgress
+                            ? `Reading photo ${Math.min(imagePageProgress.done + 1, imagePageProgress.total)} of ${imagePageProgress.total}...`
+                            : 'Reading photo...'}
+                        </p>
                         <p className="text-xs text-muted-foreground">
-                          Extracting text from image. This may take up to a minute.
+                          This can take up to a minute per photo.
                         </p>
                       </div>
                     ) : imageRawText !== null ? (
@@ -826,6 +923,21 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
                             Clear
                           </Button>
                         </div>
+                        {/* Photo reading is done by a vision model, and models
+                            reword. Testing a clean printed card produced a
+                            dropped step, a reworded one, and an ingredient
+                            that didn't exist. The text is editable precisely
+                            so that can be fixed — but nothing said it needed
+                            checking, and no one proof-reads seven paragraphs
+                            they've been told are "extracted". */}
+                        <Alert>
+                          <AlertTriangle className="h-4 w-4" />
+                          <AlertDescription className="text-xs">
+                            This was read from your photo by AI, which can reword or skip steps.
+                            Compare it against the original before continuing — especially
+                            quantities and the order of the steps.
+                          </AlertDescription>
+                        </Alert>
                         <Textarea
                           value={imageRawText}
                           onChange={(e) => setImageRawText(e.target.value)}
@@ -834,31 +946,105 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
                           placeholder="No text was extracted from the image."
                         />
                         <p className="text-xs text-muted-foreground">
-                          Fix any OCR errors above, then click Parse & Review. The text will be parsed into a structured recipe.
+                          Fix anything that's wrong above, then click Parse & Review.
                         </p>
                       </div>
                     ) : (
                       <div className="space-y-2">
-                        <Label>Upload one or more recipe photos</Label>
-                        <Input
-                          type="file"
-                          accept="image/jpeg,image/png,image/gif,image/webp,image/heic"
-                          multiple
-                          onChange={(e) => {
-                            const files = Array.from(e.target.files ?? []);
-                            e.target.value = '';
+                        <Label>
+                          {pendingPhotos.length === 0
+                            ? 'Add recipe photos'
+                            : `${pendingPhotos.length} photo${pendingPhotos.length === 1 ? '' : 's'} added`}
+                        </Label>
+
+                        {pendingPhotos.length > 0 && (
+                          <ul className="rounded-md border divide-y divide-border text-sm">
+                            {pendingPhotos.map((file, index) => (
+                              <li key={`${file.name}-${index}`} className="flex items-center justify-between gap-2 px-3 py-1.5">
+                                <span className="truncate">{file.name}</span>
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={() => setPendingPhotos(prev => prev.filter((_, i) => i !== index))}
+                                >
+                                  <X className="h-3.5 w-3.5" />
+                                </Button>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+
+                        <Button
+                          type="button"
+                          variant="outline"
+                          className="w-full"
+                          onClick={() => setImagePickerOpen(true)}
+                        >
+                          <Camera className="mr-2 h-4 w-4" />
+                          {pendingPhotos.length === 0 ? 'Choose photos' : 'Add another photo'}
+                        </Button>
+
+                        {/* One photo is unambiguous — read it. Several are not:
+                            the front and back of one card, or several cards.
+                            Guessing either way is wrong half the time. */}
+                        {pendingPhotos.length === 1 && (
+                          <Button
+                            type="button"
+                            className="w-full"
+                            onClick={() => void handlePhotosAsOneRecipe(pendingPhotos)}
+                          >
+                            Read this photo
+                          </Button>
+                        )}
+
+                        {pendingPhotos.length > 1 && (
+                          <div className="space-y-2 rounded-md border border-primary/30 bg-primary/5 p-3">
+                            <p className="text-sm font-medium">
+                              What are these {pendingPhotos.length} photos?
+                            </p>
+                            <Button
+                              type="button"
+                              className="w-full"
+                              onClick={() => void handlePhotosAsOneRecipe(pendingPhotos)}
+                            >
+                              One recipe across {pendingPhotos.length} photos
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              className="w-full"
+                              onClick={() => {
+                                const photos = pendingPhotos;
+                                setPendingPhotos([]);
+                                enterBatchMode(photos);
+                              }}
+                            >
+                              {pendingPhotos.length} separate recipes
+                            </Button>
+                            <p className="text-xs text-muted-foreground">
+                              One recipe combines the text from every photo in the order above.
+                            </p>
+                          </div>
+                        )}
+                        <FileSourcePicker
+                          open={imagePickerOpen}
+                          onOpenChange={setImagePickerOpen}
+                          onSelect={(files) => {
                             if (files.length === 0) return;
-                            if (files.length > 1) {
-                              enterBatchMode(files);
-                              return;
-                            }
-                            handleImageUpload(files[0]);
+                            // Accumulate. A phone camera hands back exactly one
+                            // photo per invocation, so capturing the back of a
+                            // card means coming through here a second time —
+                            // replacing the selection would have made that
+                            // impossible.
+                            setPendingPhotos(prev => [...prev, ...files]);
                           }}
+                          accept="image/jpeg,image/png,image/gif,image/webp"
+                          multiple
+                          title="Add recipe photos"
+                          description="Add one photo, or several. You'll choose what they are next."
                         />
                         <p className="text-xs text-muted-foreground">
-                          {true
-                            ? 'Pick one photo for a single recipe, or several to process them all at once. Supports JPG, PNG, GIF, WebP, HEIC (max 10MB each).'
-                            : 'Take a photo of a handwritten recipe card, printed recipe, or screenshot. Supports JPG, PNG, GIF, WebP, HEIC (max 10MB).'}
+                          JPG, PNG, GIF or WebP, up to 10MB each.
                         </p>
                       </div>
                     )}
@@ -866,7 +1052,22 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
                     {imageError && (
                       <Alert variant="destructive">
                         <AlertCircle className="h-4 w-4" />
-                        <AlertDescription>{imageError}</AlertDescription>
+                        <AlertDescription className="space-y-2">
+                          <p>{imageError}</p>
+                          {/* The photos are still here, so retrying costs a
+                              click rather than another trip to the recipe box. */}
+                          {pendingPhotos.length > 0 && !imageProcessing && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() => void handlePhotosAsOneRecipe(pendingPhotos)}
+                            >
+                              <RefreshCw className="mr-2 h-3.5 w-3.5" />
+                              Try again with the same {pendingPhotos.length === 1 ? 'photo' : 'photos'}
+                            </Button>
+                          )}
+                        </AlertDescription>
                       </Alert>
                     )}
                   </div>
@@ -907,7 +1108,7 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
                             {previewRecipe?.servings && <span>{previewRecipe.servings} servings</span>}
                           </div>
                           {Object.keys(importedCatalogItems).length > 0 && (
-                            <div className="text-sm text-green-600">
+                            <div className="text-sm text-success">
                               {Object.keys(importedCatalogItems).length} ingredients have catalog data for easy linking
                             </div>
                           )}
@@ -987,7 +1188,7 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
             <div className="space-y-4 py-4">
               {isLoadingSession ? (
                 <div className="flex items-center justify-center py-8">
-                  <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
+                  <LoadingSpinner size="lg" />
                 </div>
               ) : session?.parsedRecipe ? (() => {
                 const recipe = session.parsedRecipe!;
@@ -1125,14 +1326,14 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
                         <CardContent className="p-3 max-h-48 overflow-y-auto space-y-2">
                           {(overrides.ingredients || recipe.ingredients).map((ing, i) => (
                             <div key={i} className="flex items-center gap-1.5">
-                              <Input
+                              <QuantityInput
                                 className="w-16 h-8 text-xs px-2"
                                 placeholder="Qty"
-                                value={ing.quantity ?? ''}
-                                onChange={(e) => {
+                                value={ing.quantity}
+                                onValueChange={(quantity) => {
                                   const current = (overrides.ingredients) || [...recipe.ingredients];
                                   const updated = [...current];
-                                  updated[i] = { ...updated[i], quantity: e.target.value ? parseFloat(e.target.value) : undefined };
+                                  updated[i] = { ...updated[i], quantity };
                                   setOverrides(prev => ({ ...prev, ingredients: updated }))
 ;
                                 }}
@@ -1249,8 +1450,7 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
                       <Button onClick={() => {
                         // Tier 1 (basic): no catalog linking — ingredients
                         // save as text. Skip straight to the confirm step.
-                        setCatalogSuggestions([]);
-                        setStep('confirm');
+                                            setStep('confirm');
                       }}>
                         {nextStepLabel ? `Continue to ${nextStepLabel}` : 'Continue'}
                         <ChevronRight className="ml-2 h-4 w-4" />
@@ -1321,170 +1521,28 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
             </div>
           )}
 
-          {step === 'quick-catalog' && (() => {
-            const matched = ingredientMatches.filter(m => m.matchedItemId);
-            const unmatched = catalogSuggestions;
-            const allResolved = unmatched.every(s =>
-              (s.action === 'create' && s.editedName.trim()) ||
-              (s.action === 'link' && s.linkedItemId)
-            );
-            const newItemCount = unmatched.filter(s => s.action === 'create').length;
-
-            return (
-            <div className="space-y-4 py-4">
-              <div>
-                <h3 className="font-medium">Link Ingredients to Catalog</h3>
-                <p className="text-sm text-muted-foreground mt-1">
-                  Each ingredient needs a catalog item.
-                  {matched.length > 0 && ` ${matched.length} auto-matched.`}
-                  {unmatched.length > 0 && ` ${unmatched.length} need linking.`}
-                </p>
-              </div>
-
-              {/* Already matched */}
-              {matched.length > 0 && (
-                <div className="space-y-1">
-                  <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide">Auto-matched</p>
-                  {matched.map(m => (
-                    <div key={m.parsedName} className="flex items-center gap-2 px-3 py-1.5 rounded bg-muted/30 text-sm">
-                      <Check className="h-3.5 w-3.5 text-green-500 shrink-0" />
-                      <span className="text-muted-foreground truncate">{m.parsedName}</span>
-                      <span className="text-muted-foreground shrink-0">→</span>
-                      <span className="font-medium truncate">{m.matchedItemName}</span>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {/* Unmatched — create new or link to existing */}
-              {unmatched.length > 0 && (
-                <div className="space-y-1">
-                  <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide">Needs linking</p>
-                  <div className="space-y-2">
-                    {unmatched.map((suggestion, idx) => (
-                      <div key={suggestion.originalName} className="p-3 rounded-lg border space-y-2">
-                        <div className="flex items-center justify-between">
-                          <p className="text-sm font-medium">{suggestion.originalName}</p>
-                          <div className="flex gap-1">
-                            <button
-                              type="button"
-                              className={cn(
-                                'text-xs px-2 py-0.5 rounded transition-colors',
-                                suggestion.action === 'create'
-                                  ? 'bg-primary text-primary-foreground'
-                                  : 'bg-muted text-muted-foreground hover:text-foreground'
-                              )}
-                              onClick={() => setCatalogSuggestions(prev => prev.map((s, i) =>
-                                i === idx ? { ...s, action: 'create', linkedItemId: undefined, linkedItemName: undefined } : s
-                              ))}
-                            >
-                              Create new
-                            </button>
-                            <button
-                              type="button"
-                              className={cn(
-                                'text-xs px-2 py-0.5 rounded transition-colors',
-                                suggestion.action === 'link'
-                                  ? 'bg-primary text-primary-foreground'
-                                  : 'bg-muted text-muted-foreground hover:text-foreground'
-                              )}
-                              onClick={() => setCatalogSuggestions(prev => prev.map((s, i) =>
-                                i === idx ? { ...s, action: 'link' } : s
-                              ))}
-                            >
-                              Link existing
-                            </button>
-                          </div>
-                        </div>
-
-                        {suggestion.action === 'create' ? (
-                          <div className="space-y-1.5">
-                            <input
-                              className="text-sm bg-transparent border-b border-border focus:border-primary focus:outline-none px-0 py-0.5 w-full"
-                              placeholder="Item name"
-                              value={suggestion.editedName}
-                              onChange={(e) => setCatalogSuggestions(prev => prev.map((s, i) =>
-                                i === idx ? { ...s, editedName: e.target.value } : s
-                              ))}
-                            />
-                            <div className="flex items-center gap-2">
-                              <select
-                                className="text-xs rounded border bg-muted/50 px-1.5 py-0.5 text-muted-foreground hover:text-foreground cursor-pointer"
-                                value={suggestion.category || ''}
-                                onChange={(e) => setCatalogSuggestions(prev => prev.map((s, i) =>
-                                  i === idx ? { ...s, category: e.target.value || undefined } : s
-                                ))}
-                              >
-                                <option value="">No category</option>
-                                {categories.map(cat => (
-                                  <option key={cat} value={cat}>{cat}</option>
-                                ))}
-                              </select>
-                              {suggestion.similarExisting && (
-                                <Badge variant="outline" className="text-xs text-warning-foreground border-warning/50">
-                                  Similar to: {suggestion.similarExisting}
-                                </Badge>
-                              )}
-                            </div>
-                          </div>
-                        ) : (
-                          <Combobox
-                            options={existingItemOptions}
-                            value={suggestion.linkedItemId || ''}
-                            onValueChange={(value) => {
-                              const item = existingItems.find(i => i.id === value);
-                              setCatalogSuggestions(prev => prev.map((s, i) =>
-                                i === idx ? {
-                                  ...s,
-                                  linkedItemId: value || undefined,
-                                  linkedItemName: item?.name,
-                                } : s
-                              ));
-                            }}
-                            placeholder="Search items..."
-                            searchPlaceholder="Type to search..."
-                            emptyText="No matching items"
-                          />
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              <div className="flex justify-between">
-                <Button variant="outline" onClick={() => setStep('review')}>
-                  Back
-                </Button>
-                <Button
-                  onClick={() => setStep('confirm')}
-                  disabled={!allResolved}
-                >
-                  {newItemCount > 0
-                    ? `Continue — ${newItemCount} new item${newItemCount !== 1 ? 's' : ''} to create`
-                    : 'Continue to Save'}
-                  <ChevronRight className="ml-2 h-4 w-4" />
-                </Button>
-              </div>
-            </div>
-            );
-          })()}
-
           {step === 'confirm' && (
             <div className="space-y-4 py-4">
               <div className="text-center py-6">
-                <Check className="h-16 w-16 mx-auto text-green-500" />
+                <Check className="h-16 w-16 mx-auto text-success" />
                 <h3 className="mt-4 text-lg font-medium">Ready to Import</h3>
                 <p className="text-sm text-muted-foreground mt-1">
                   {session?.parsedRecipe?.title ?? overrides.title}
                 </p>
                 <div className="text-xs text-muted-foreground mt-3 space-y-1">
-                  <p>{ingredientMatches.length} ingredients total</p>
-                  {catalogSuggestions.filter(s => s.action === 'create').length > 0 && (
-                    <p>{catalogSuggestions.filter(s => s.action === 'create').length} new catalog items will be created</p>
+                  {/* Count the recipe, not the link list. ingredientMatches is
+                      only populated by the linking step, which Basic tier
+                      skips — so the last screen before saving told the default
+                      user their import had found nothing. */}
+                  <p>{confirmIngredientCount} ingredient{confirmIngredientCount === 1 ? '' : 's'} total</p>
+                  {isAdvanced && linkedCount > 0 && (
+                    <p>{linkedCount} linked to inventory items</p>
                   )}
-                  {catalogSuggestions.filter(s => s.action === 'link').length > 0 && (
-                    <p>{catalogSuggestions.filter(s => s.action === 'link').length} linked to existing items</p>
+                  {!isAdvanced && (
+                    <p>
+                      Ingredients save as text. Turn on inventory tracking in Settings → Household
+                      to link them to items you keep in stock.
+                    </p>
                   )}
                 </div>
               </div>
@@ -1503,5 +1561,6 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
         </div>
       </DialogContent>
     </Dialog>
+    </>
   );
 }

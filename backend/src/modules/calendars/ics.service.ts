@@ -1,8 +1,9 @@
 import ICAL from 'ical.js';
 import { db } from '../../config/database.js';
 import { calendars, calendarEvents, type CalendarEvent } from '../../db/schema/index.js';
-import { eq, and, inArray } from 'drizzle-orm';
+import { eq } from 'drizzle-orm';
 import { logger } from '../../lib/logger.js';
+import { Errors } from '../../lib/errors.js';
 
 export interface ParsedEvent {
   title: string;
@@ -39,7 +40,7 @@ export function parseIcsContent(icsContent: string): ParsedEvent[] {
 
       // Check if this is a cancelled instance
       const status = vevent.getFirstPropertyValue('status');
-      const isCancelled = status && status.toLowerCase() === 'cancelled';
+      const isCancelled = status && (status as string).toLowerCase() === 'cancelled';
 
       const startDate = event.startDate;
       const endDate = event.endDate;
@@ -67,7 +68,7 @@ export function parseIcsContent(icsContent: string): ParsedEvent[] {
         for (const exdateProp of exdateProps) {
           const exdateValue = exdateProp.getFirstValue();
           if (exdateValue) {
-            exDates.push(exdateValue.toJSDate().toISOString());
+            exDates.push((exdateValue as ICAL.Time).toJSDate().toISOString());
           }
         }
         if (exDates.length > 0) {
@@ -83,7 +84,7 @@ export function parseIcsContent(icsContent: string): ParsedEvent[] {
         for (const rdateProp of rdateProps) {
           const rdateValue = rdateProp.getFirstValue();
           if (rdateValue) {
-            rDates.push(rdateValue.toJSDate().toISOString());
+            rDates.push((rdateValue as ICAL.Time).toJSDate().toISOString());
           }
         }
         if (rDates.length > 0) {
@@ -103,7 +104,7 @@ export function parseIcsContent(icsContent: string): ParsedEvent[] {
       if (recurrenceIdProp) {
         const recurrenceIdValue = recurrenceIdProp.getFirstValue();
         if (recurrenceIdValue) {
-          originalStartTime = recurrenceIdValue.toJSDate();
+          originalStartTime = (recurrenceIdValue as ICAL.Time).toJSDate();
           // The UID should match the master event's UID
           recurringEventId = uid;
           recurrenceStatus = isCancelled ? 'cancelled' : 'exception';
@@ -158,11 +159,22 @@ export async function importIcsToCalendar(
   });
 
   if (!calendar || calendar.householdId !== householdId) {
-    throw new Error('Calendar not found');
+    throw Errors.notFound('Calendar');
   }
 
   if (calendar.isReadOnly) {
-    throw new Error('Calendar is read-only');
+    throw Errors.forbidden('Calendar is read-only');
+  }
+
+  // A synced calendar's external_id column belongs to the provider. An ICS
+  // import would fill it with ICS UIDs, which the outbound sweep would then
+  // read as "Google already has this" — skipping the create, and later
+  // calling updateGoogleEvent with an id Google has never seen. Bulk import
+  // into a synced calendar is not part of two-way sync.
+  if (calendar.isSynced) {
+    throw Errors.forbidden(
+      'This calendar is synced with an external provider — import into a local calendar instead'
+    );
   }
 
   // Parse ICS content

@@ -1,4 +1,4 @@
-import { apiGet, apiPost, apiPut, apiPatch, apiDelete } from './client';
+import { apiGet, apiPost, apiPut, apiPatch, apiDelete, getCsrfToken, CSRF_HEADER } from './client';
 import type {
   Calendar,
   CalendarEvent,
@@ -106,33 +106,6 @@ export interface AddReminderRequest {
 
 export type PermissionLevel = 'view_busy' | 'view' | 'edit';
 
-export interface ShareCalendarRequest {
-  householdId: string;
-  permissionLevel: PermissionLevel;
-}
-
-export interface CalendarShare {
-  id: string;
-  householdId: string;
-  householdName: string;
-  permissionLevel: PermissionLevel;
-  createdAt?: string;
-}
-
-export interface ConnectedHousehold {
-  id: string;
-  name: string;
-}
-
-export interface SharedCalendar extends Calendar {
-  isShared: boolean;
-  sharedBy: {
-    householdId: string;
-    householdName: string;
-  };
-  permissionLevel: PermissionLevel;
-}
-
 export interface PublicLinkStatus {
   enabled: boolean;
   publicToken?: string;
@@ -228,7 +201,7 @@ export const calendarsApi = {
     apiGet<{ configured: boolean }>('/calendars/sync/google/status'),
 
   startGoogleConnect: () =>
-    apiPost<{ authUrl: string }>('/calendars/sync/google/connect'),
+    apiPost<{ authUrl: string; relayStart: string }>('/calendars/sync/google/connect'),
 
   getGoogleCalendars: () =>
     apiGet<{ calendars: Array<{
@@ -237,6 +210,9 @@ export const calendarsApi = {
       description?: string;
       backgroundColor?: string;
       primary?: boolean;
+      // 'owner' | 'writer' | 'reader' | 'freeBusyReader'. Only owner/writer
+      // connect as writable — see getGoogleCalendarAccessRole on the backend.
+      accessRole?: string;
     }> }>('/calendars/sync/google/calendars'),
 
   completeGoogleSync: (data: { googleCalendarId: string; name: string; color?: string }) =>
@@ -255,10 +231,12 @@ export const calendarsApi = {
   importIcs: async (calendarId: string, file: File) => {
     const formData = new FormData();
     formData.append('file', file);
+    const csrfToken = await getCsrfToken();
     const response = await fetch(`/api/v1/calendars/${calendarId}/import`, {
       method: 'POST',
       body: formData,
       credentials: 'include',
+      headers: csrfToken ? { [CSRF_HEADER]: csrfToken } : undefined,
     });
     if (!response.ok) {
       const error = await response.json();
@@ -297,25 +275,6 @@ export const calendarsApi = {
   completeOutlookSync: (data: { outlookCalendarId: string; name: string; color?: string }) =>
     apiPost<{ calendar: Calendar; syncResult?: { created: number; updated: number; deleted: number }; syncError?: string }>('/calendars/sync/outlook/complete', data),
 
-  // Calendar Sharing
-  shareCalendar: (calendarId: string, data: ShareCalendarRequest) =>
-    apiPost<{ share: CalendarShare }>(`/calendars/${calendarId}/share`, data),
-
-  getCalendarShares: (calendarId: string) =>
-    apiGet<{ shares: CalendarShare[] }>(`/calendars/${calendarId}/shares`),
-
-  updateShare: (calendarId: string, shareId: string, permissionLevel: PermissionLevel) =>
-    apiPatch<{ share: CalendarShare }>(`/calendars/${calendarId}/shares/${shareId}`, { permissionLevel }),
-
-  removeShare: (calendarId: string, shareId: string) =>
-    apiDelete<{ message: string }>(`/calendars/${calendarId}/shares/${shareId}`),
-
-  getSharedWithMe: () =>
-    apiGet<{ calendars: SharedCalendar[] }>('/calendars/shared-with-me'),
-
-  getConnectedHouseholds: () =>
-    apiGet<{ households: ConnectedHousehold[] }>('/calendars/sharing/households'),
-
   // Public ICS Links
   getPublicLinkStatus: (calendarId: string) =>
     apiGet<PublicLinkStatus>(`/calendars/${calendarId}/public-link`),
@@ -342,6 +301,33 @@ export const calendarsApi = {
   deleteAccessRule: (calendarId: string, ruleId: string) =>
     apiDelete<{ message: string }>(`/calendars/${calendarId}/access/${ruleId}`),
 };
+
+/**
+ * Send the browser to the OAuth relay rather than straight to Google.
+ *
+ * The relay is the one redirect URI Google will accept, and it has no way to
+ * know where this box lives — nor should it, since it is hosted on the Basis
+ * cloud and household addresses must never reach it. So the box's own origin
+ * rides in the URL fragment, which browsers never send to a server, and the
+ * relay keeps it in its own localStorage for the trip to Google and back.
+ *
+ * Throws if either value is missing. That happens when this box's backend
+ * predates `relayStart` in the connect response (frontend deployed ahead of
+ * backend) — better to surface a readable error than send the browser to
+ * `undefined#return=...`.
+ */
+export function relayHandoffUrl(relayStart: string | undefined, authUrl: string | undefined): string {
+  if (!relayStart || !authUrl) {
+    throw new Error(
+      'This box needs an update before Google Calendar can connect. Update Basis and try again.'
+    );
+  }
+  const params = new URLSearchParams({
+    return: window.location.origin,
+    to: authUrl,
+  });
+  return `${relayStart}#${params.toString()}`;
+}
 
 export interface CalendarAccessRule {
   id: string;

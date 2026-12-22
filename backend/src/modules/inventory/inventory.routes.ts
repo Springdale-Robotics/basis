@@ -1,14 +1,14 @@
 import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { db } from '../../config/database.js';
-import { inventoryAreas, inventoryItems, inventoryStock, shoppingList, leftovers, recipeIngredients, recipes } from '../../db/schema/index.js';
+import { inventoryAreas, inventoryItems, inventoryStock, shoppingList, leftovers, recipeIngredients, recipes, ingredientAliases } from '../../db/schema/index.js';
 import { eq, and, lt, lte, sql, isNotNull, isNull } from 'drizzle-orm';
-import { authMiddleware, requireMember } from '../../middleware/auth.middleware.js';
+import { authMiddleware } from '../../middleware/auth.middleware.js';
 import { requireInventoryAccess, requireShoppingListAccess } from '../../middleware/permission.middleware.js';
 import { Errors } from '../../lib/errors.js';
 import { randomBytes } from 'crypto';
-import { shoppingListSourceSchema } from '../../lib/validators.js';
 import { convertWithDensity, normalizeUnit, getUnitCategory, isNegligible, type QuantityUnitSizes } from '../../lib/unit-conversions.js';
+import { sumStock } from '../../lib/stock-total.js';
 import { inArray } from 'drizzle-orm';
 import {
   getItemConfidence,
@@ -17,10 +17,13 @@ import {
   reconcileItem,
   markOutOfStock,
 } from '../../services/inventory-confidence.service.js';
+import { emitInventoryEvent, emitShoppingListUpdate } from '../../websocket/events.js';
 
 /**
- * Calculate total stock quantity for an item, converting all stock entries to the target unit.
- * Uses density for weight↔volume and quantityUnitSizes for custom count units.
+ * Calculate total stock quantity for an item, converting all stock entries to
+ * the target unit (shared implementation in lib/stock-total.ts). The total
+ * counts convertible tranches only; unconverted units are reported so the UI
+ * can flag them.
  */
 function calculateTotalStockWithConversions(
   stockEntries: Array<{ quantity: string; unit: string | null }>,
@@ -28,30 +31,55 @@ function calculateTotalStockWithConversions(
   density: number | null,
   quantityUnitSizes: QuantityUnitSizes = {}
 ): { total: number; allConverted: boolean; unconvertedUnits: string[] } {
-  let total = 0;
-  let allConverted = true;
-  const unconvertedUnits: string[] = [];
+  const { convertedTotal, allConverted, unconvertedUnits } = sumStock(
+    stockEntries,
+    targetUnit,
+    density,
+    quantityUnitSizes
+  );
+  return { total: convertedTotal, allConverted, unconvertedUnits };
+}
 
-  for (const entry of stockEntries) {
-    const qty = parseFloat(entry.quantity);
-    const entryUnit = entry.unit || targetUnit;
+/**
+ * Assert that an inventory item belongs to the given household; throws 404
+ * otherwise. Use before any operation that takes an item id from the caller
+ * and isn't already household-scoped in its own query.
+ */
+async function assertHouseholdItem(itemId: string, householdId: string): Promise<void> {
+  const item = await db.query.inventoryItems.findFirst({
+    where: and(eq(inventoryItems.id, itemId), eq(inventoryItems.householdId, householdId)),
+    columns: { id: true },
+  });
+  if (!item) throw Errors.notFound('Item');
+}
 
-    if (normalizeUnit(entryUnit) === normalizeUnit(targetUnit)) {
-      total += qty;
-    } else {
-      const converted = convertWithDensity(qty, entryUnit, targetUnit, density, quantityUnitSizes);
-      if (converted !== null) {
-        total += converted;
-      } else {
-        allConverted = false;
-        if (!unconvertedUnits.includes(entryUnit)) {
-          unconvertedUnits.push(entryUnit);
-        }
-      }
-    }
-  }
+/** Same as assertHouseholdItem, for inventory areas. */
+async function assertHouseholdArea(areaId: string, householdId: string): Promise<void> {
+  const area = await db.query.inventoryAreas.findFirst({
+    where: and(eq(inventoryAreas.id, areaId), eq(inventoryAreas.householdId, householdId)),
+    columns: { id: true },
+  });
+  if (!area) throw Errors.notFound('Area');
+}
 
-  return { total, allConverted, unconvertedUnits };
+/**
+ * Bulk form of assertHouseholdArea for routes that accept many area ids at once.
+ * Null/undefined entries are ignored (they clear rather than set an area), and
+ * the distinct remainder is checked in a single query.
+ */
+async function assertHouseholdAreas(
+  areaIds: Array<string | null | undefined>,
+  householdId: string
+): Promise<void> {
+  const distinct = [...new Set(areaIds.filter((id): id is string => Boolean(id)))];
+  if (distinct.length === 0) return;
+
+  const found = await db
+    .select({ id: inventoryAreas.id })
+    .from(inventoryAreas)
+    .where(and(inArray(inventoryAreas.id, distinct), eq(inventoryAreas.householdId, householdId)));
+
+  if (found.length !== distinct.length) throw Errors.notFound('Area');
 }
 
 /**
@@ -330,6 +358,7 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
         })
         .returning();
 
+      emitInventoryEvent(request.user!.householdId, { areaId: area.id, action: 'created' });
       return { success: true, data: { area } };
     }
   );
@@ -353,6 +382,7 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
 
       if (!updated) throw Errors.notFound('Area');
 
+      emitInventoryEvent(request.user!.householdId, { areaId: updated.id, action: 'updated' });
       return { success: true, data: { area: updated } };
     }
   );
@@ -370,6 +400,7 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
           )
         );
 
+      emitInventoryEvent(request.user!.householdId, { areaId: request.params.id, action: 'deleted' });
       return { success: true, data: { message: 'Area deleted' } };
     }
   );
@@ -384,13 +415,22 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
         })
         .parse(request.body);
 
-      for (const item of order) {
-        await db
-          .update(inventoryAreas)
-          .set({ sortOrder: item.sortOrder })
-          .where(eq(inventoryAreas.id, item.id));
-      }
+      // One transaction so concurrent reorders can't interleave
+      await db.transaction(async (tx) => {
+        for (const item of order) {
+          await tx
+            .update(inventoryAreas)
+            .set({ sortOrder: item.sortOrder })
+            .where(
+              and(
+                eq(inventoryAreas.id, item.id),
+                eq(inventoryAreas.householdId, request.user!.householdId)
+              )
+            );
+        }
+      });
 
+      emitInventoryEvent(request.user!.householdId, { action: 'updated' });
       return { success: true, data: { message: 'Areas reordered' } };
     }
   );
@@ -442,6 +482,10 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
     async (request) => {
       const input = createItemSchema.parse(request.body);
 
+      if (input.defaultAreaId) {
+        await assertHouseholdArea(input.defaultAreaId, request.user!.householdId);
+      }
+
       // Generate internal ID if no barcode
       const internalId = input.barcode ? null : `HM-${randomBytes(3).toString('hex').toUpperCase()}`;
 
@@ -463,6 +507,7 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
         })
         .returning();
 
+      emitInventoryEvent(request.user!.householdId, { itemId: item.id, action: 'created' });
       return { success: true, data: { item } };
     }
   );
@@ -499,7 +544,13 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
       if (input.category !== undefined) updateData.category = input.category;
       if (input.keepInStock !== undefined) updateData.keepInStock = input.keepInStock;
       if (input.minStockQuantity !== undefined) updateData.minStockQuantity = input.minStockQuantity.toString();
-      if (input.defaultAreaId !== undefined) updateData.defaultAreaId = input.defaultAreaId;
+      if (input.defaultAreaId !== undefined) {
+        // A falsy value clears the default area and needs no ownership check.
+        if (input.defaultAreaId) {
+          await assertHouseholdArea(input.defaultAreaId, request.user!.householdId);
+        }
+        updateData.defaultAreaId = input.defaultAreaId;
+      }
       if (input.density !== undefined) updateData.density = input.density.toString();
       if (input.quantityUnitSizes !== undefined) {
         // Reject saves that would put the sizes map into a cycle (e.g.
@@ -536,6 +587,7 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
 
       if (!updated) throw Errors.notFound('Item');
 
+      emitInventoryEvent(request.user!.householdId, { itemId: updated.id, action: 'updated' });
       return { success: true, data: { item: updated } };
     }
   );
@@ -596,6 +648,7 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
         .where(eq(inventoryItems.id, request.params.id))
         .returning();
 
+      emitInventoryEvent(request.user!.householdId, { itemId: request.params.id, action: 'updated' });
       return { success: true, data: { item: updated } };
     }
   );
@@ -603,8 +656,10 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
   // Get recipes linked to an inventory item
   app.get<{ Params: { id: string } }>(
     '/items/:id/linked-recipes',
-    { preHandler: [authMiddleware, requireMember()] },
+    { preHandler: [authMiddleware, requireInventoryAccess('view')] },
     async (request) => {
+      await assertHouseholdItem(request.params.id, request.user!.householdId);
+
       const linkedRecipes = await db
         .select({
           recipeId: recipeIngredients.recipeId,
@@ -613,7 +668,12 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
         })
         .from(recipeIngredients)
         .innerJoin(recipes, eq(recipeIngredients.recipeId, recipes.id))
-        .where(eq(recipeIngredients.inventoryItemId, request.params.id));
+        .where(
+          and(
+            eq(recipeIngredients.inventoryItemId, request.params.id),
+            eq(recipes.householdId, request.user!.householdId)
+          )
+        );
 
       return { success: true, data: { linkedRecipes } };
     }
@@ -629,13 +689,28 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
       });
       const { newItemId } = schema.parse(request.body);
 
-      // Update all recipe ingredients pointing to old item
+      // Both the source and target item must belong to the caller's household
+      await assertHouseholdItem(request.params.id, request.user!.householdId);
+      await assertHouseholdItem(newItemId, request.user!.householdId);
+
+      // Update all recipe ingredients pointing to old item, scoped to this
+      // household's recipes so foreign links are never rewritten
+      const householdRecipeIds = db
+        .select({ id: recipes.id })
+        .from(recipes)
+        .where(eq(recipes.householdId, request.user!.householdId));
+
       const result = await db
         .update(recipeIngredients)
         .set({ inventoryItemId: newItemId })
-        .where(eq(recipeIngredients.inventoryItemId, request.params.id));
+        .where(
+          and(
+            eq(recipeIngredients.inventoryItemId, request.params.id),
+            inArray(recipeIngredients.recipeId, householdRecipeIds)
+          )
+        );
 
-      return { success: true, data: { message: 'Relinked', updatedCount: result.rowCount } };
+      return { success: true, data: { message: 'Relinked', updatedCount: result.count } };
     }
   );
 
@@ -669,6 +744,7 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
           )
         );
 
+      emitInventoryEvent(request.user!.householdId, { itemId: request.params.id, action: 'deleted' });
       return { success: true, data: { message: 'Item deleted' } };
     }
   );
@@ -681,6 +757,10 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
       const input = quickCreateItemSchema.parse(request.body);
 
       // Generate internal ID
+      if (input.defaultAreaId) {
+        await assertHouseholdArea(input.defaultAreaId, request.user!.householdId);
+      }
+
       const internalId = `HM-${randomBytes(3).toString('hex').toUpperCase()}`;
 
       const [item] = await db
@@ -695,6 +775,7 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
         })
         .returning();
 
+      emitInventoryEvent(request.user!.householdId, { itemId: item.id, action: 'created' });
       return { success: true, data: { item } };
     }
   );
@@ -705,6 +786,14 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
     { preHandler: [authMiddleware, requireInventoryAccess('edit')] },
     async (request) => {
       const input = batchCreateItemsSchema.parse(request.body);
+
+      // Verify every distinct area up front in one query rather than once per
+      // item — a batch can carry 50 items, and none of them should be inserted
+      // if any names an area from another household.
+      await assertHouseholdAreas(
+        input.items.map((itemData) => itemData.defaultAreaId),
+        request.user!.householdId
+      );
 
       const createdItems = [];
 
@@ -743,6 +832,7 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
         createdItems.push(item);
       }
 
+      emitInventoryEvent(request.user!.householdId, { action: 'created' });
       return { success: true, data: { items: createdItems } };
     }
   );
@@ -782,6 +872,7 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
         }
       }
 
+      emitInventoryEvent(request.user!.householdId, { action: 'deleted' });
       return { success: true, data: { message: `${input.itemIds.length} items processed` } };
     }
   );
@@ -804,6 +895,14 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
         }
       }
 
+      // The area applies uniformly to every selected item, so it is checked
+      // once here rather than per item. It used to sit inside the loop, which
+      // issued the same lookup for all 50 items in a batch. (Predates the LLM
+      // work — came in with the defaultAreaId tenancy fix.)
+      if (input.updates.defaultAreaId) {
+        await assertHouseholdArea(input.updates.defaultAreaId, request.user!.householdId);
+      }
+
       const updatedItems = [];
       for (const itemId of input.itemIds) {
         const updateData: Record<string, unknown> = { updatedAt: new Date() };
@@ -818,6 +917,8 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
           updateData.minStockQuantity = input.updates.minStockQuantity.toString();
         }
         if (input.updates.defaultAreaId !== undefined) {
+          // Nullable schema: null clears the area. Ownership was checked once
+          // above, before the loop.
           updateData.defaultAreaId = input.updates.defaultAreaId;
         }
         if (input.updates.defaultUnit !== undefined) {
@@ -853,6 +954,7 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
         }
       }
 
+      emitInventoryEvent(request.user!.householdId, { action: 'updated' });
       return { success: true, data: { items: updatedItems } };
     }
   );
@@ -863,8 +965,14 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
     '/stock',
     { preHandler: [authMiddleware, requireInventoryAccess('view')] },
     async (request) => {
-      // Get all stock with item and area info
+      // Get all stock with item and area info, scoped to this household's items.
+      const householdItemIds = db
+        .select({ id: inventoryItems.id })
+        .from(inventoryItems)
+        .where(eq(inventoryItems.householdId, request.user!.householdId));
+
       const stock = await db.query.inventoryStock.findMany({
+        where: inArray(inventoryStock.itemId, householdItemIds),
         with: {
           item: true,
           area: true,
@@ -881,6 +989,10 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
     async (request) => {
       const input = addStockSchema.parse(request.body);
 
+      // The caller supplies arbitrary UUIDs — both must be in their household
+      await assertHouseholdItem(input.itemId, request.user!.householdId);
+      await assertHouseholdArea(input.areaId, request.user!.householdId);
+
       const [stock] = await db
         .insert(inventoryStock)
         .values({
@@ -892,6 +1004,7 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
         })
         .returning();
 
+      emitInventoryEvent(request.user!.householdId, { itemId: input.itemId, action: 'quantity_changed' });
       return { success: true, data: { stock } };
     }
   );
@@ -902,6 +1015,16 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
     async (request) => {
       const input = addStockSchema.partial().parse(request.body);
 
+      // If the caller re-points the row at a different item/area, those must
+      // also belong to their household
+      if (input.itemId) await assertHouseholdItem(input.itemId, request.user!.householdId);
+      if (input.areaId) await assertHouseholdArea(input.areaId, request.user!.householdId);
+
+      const householdItemIds = db
+        .select({ id: inventoryItems.id })
+        .from(inventoryItems)
+        .where(eq(inventoryItems.householdId, request.user!.householdId));
+
       const [updated] = await db
         .update(inventoryStock)
         .set({
@@ -910,11 +1033,17 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
           expiryDate: input.expiryDate?.toISOString().split('T')[0],
           updatedAt: new Date(),
         })
-        .where(eq(inventoryStock.id, request.params.id))
+        .where(
+          and(
+            eq(inventoryStock.id, request.params.id),
+            inArray(inventoryStock.itemId, householdItemIds)
+          )
+        )
         .returning();
 
       if (!updated) throw Errors.notFound('Stock entry');
 
+      emitInventoryEvent(request.user!.householdId, { itemId: updated.itemId ?? undefined, action: 'quantity_changed' });
       return { success: true, data: { stock: updated } };
     }
   );
@@ -923,8 +1052,21 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
     '/stock/:id',
     { preHandler: [authMiddleware, requireInventoryAccess('edit')] },
     async (request) => {
-      await db.delete(inventoryStock).where(eq(inventoryStock.id, request.params.id));
+      const householdItemIds = db
+        .select({ id: inventoryItems.id })
+        .from(inventoryItems)
+        .where(eq(inventoryItems.householdId, request.user!.householdId));
 
+      await db
+        .delete(inventoryStock)
+        .where(
+          and(
+            eq(inventoryStock.id, request.params.id),
+            inArray(inventoryStock.itemId, householdItemIds)
+          )
+        );
+
+      emitInventoryEvent(request.user!.householdId, { action: 'quantity_changed' });
       return { success: true, data: { message: 'Stock entry deleted' } };
     }
   );
@@ -945,7 +1087,7 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
         ),
         with: {
           item: {
-            columns: { id: true, name: true, icon: true, householdId: true },
+            columns: { id: true, name: true, householdId: true },
           },
           area: {
             columns: { id: true, name: true, icon: true },
@@ -1088,8 +1230,8 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
         ...entry,
         // Use customName if set, otherwise use linked inventory item name
         customName: entry.customName || entry.item?.name || null,
-        // Use category from linked item if not set on shopping list entry
-        category: entry.category || entry.item?.category || null,
+        // Use category from linked item (shopping_list rows have no category of their own)
+        category: entry.item?.category || null,
       }));
 
       return { success: true, data: { shoppingList: transformedList } };
@@ -1120,6 +1262,7 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
         })
         .returning();
 
+      emitShoppingListUpdate(request.user!.householdId);
       return { success: true, data: { item } };
     }
   );
@@ -1182,6 +1325,7 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
         .where(eq(shoppingList.id, request.params.id))
         .returning();
 
+      emitShoppingListUpdate(request.user!.householdId);
       return { success: true, data: { item: updated } };
     }
   );
@@ -1217,6 +1361,7 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
           .set({ isChecked: false, updatedAt: new Date() })
           .where(eq(shoppingList.id, request.params.id))
           .returning();
+        emitShoppingListUpdate(request.user!.householdId);
         return { success: true, data: { item: updated, remainderItem: null, conversion: null } };
       }
 
@@ -1332,6 +1477,7 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
         .where(eq(shoppingList.id, request.params.id))
         .returning();
 
+      emitShoppingListUpdate(request.user!.householdId);
       return { success: true, data: { item: updated, remainderItem, conversion } };
     }
   );
@@ -1354,39 +1500,52 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
         .parse(request.body);
 
       const item = await db.query.shoppingList.findFirst({
-        where: eq(shoppingList.id, request.params.id),
+        where: and(
+          eq(shoppingList.id, request.params.id),
+          eq(shoppingList.householdId, request.user!.householdId)
+        ),
       });
 
       if (!item || !item.itemId) {
         throw Errors.notFound('Shopping list item');
       }
 
-      // Add to inventory
-      if (splits && splits.length > 0) {
-        for (const split of splits) {
-          await db.insert(inventoryStock).values({
-            itemId: item.itemId,
-            areaId: split.areaId,
-            quantity: split.quantity.toString(),
-            unit: item.unit,
-            expiryDate: split.expiryDate?.toISOString().split('T')[0],
-          });
-        }
-      } else if (areaId) {
-        await db.insert(inventoryStock).values({
-          itemId: item.itemId,
-          areaId,
-          quantity: (quantity || parseFloat(item.quantity || '1')).toString(),
-          unit: item.unit,
-          expiryDate: expiryDate?.toISOString().split('T')[0],
-        });
+      // Caller-supplied area ids must belong to the household
+      for (const targetAreaId of splits?.map((s) => s.areaId) ?? (areaId ? [areaId] : [])) {
+        await assertHouseholdArea(targetAreaId, request.user!.householdId);
       }
 
-      // Remove from shopping list
-      await db
-        .delete(shoppingList)
-        .where(eq(shoppingList.id, request.params.id));
+      // Insert stock + remove from list atomically — a failure between the
+      // two either duplicated stock on retry or lost the list row.
+      await db.transaction(async (tx) => {
+        if (splits && splits.length > 0) {
+          for (const split of splits) {
+            await tx.insert(inventoryStock).values({
+              itemId: item.itemId!,
+              areaId: split.areaId,
+              quantity: split.quantity.toString(),
+              unit: item.unit,
+              expiryDate: split.expiryDate?.toISOString().split('T')[0],
+            });
+          }
+        } else if (areaId) {
+          await tx.insert(inventoryStock).values({
+            itemId: item.itemId!,
+            areaId,
+            quantity: (quantity || parseFloat(item.quantity || '1')).toString(),
+            unit: item.unit,
+            expiryDate: expiryDate?.toISOString().split('T')[0],
+          });
+        }
 
+        // Remove from shopping list
+        await tx
+          .delete(shoppingList)
+          .where(eq(shoppingList.id, request.params.id));
+      });
+
+      emitShoppingListUpdate(request.user!.householdId);
+      emitInventoryEvent(request.user!.householdId, { itemId: item.itemId, action: 'quantity_changed' });
       return { success: true, data: { message: 'Moved to inventory' } };
     }
   );
@@ -1404,6 +1563,7 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
           )
         );
 
+      emitShoppingListUpdate(request.user!.householdId);
       return { success: true, data: { message: 'Item removed' } };
     }
   );
@@ -1421,6 +1581,7 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
           )
         );
 
+      emitShoppingListUpdate(request.user!.householdId);
       return { success: true, data: { message: 'Checked items cleared' } };
     }
   );
@@ -1435,6 +1596,13 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
           defaultAreaId: z.string().uuid().optional(),
         })
         .parse(request.body);
+
+      // This fallback area is written straight onto inventory_stock rows below,
+      // and inventory_stock's RLS policy constrains item_id only — nothing
+      // downstream would catch a foreign area.
+      if (defaultAreaId) {
+        await assertHouseholdArea(defaultAreaId, request.user!.householdId);
+      }
 
       // Get all checked items with itemId (can be added to inventory)
       const checkedItems = await db.query.shoppingList.findMany({
@@ -1467,18 +1635,23 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
           continue;
         }
 
-        // Add to inventory stock
-        await db.insert(inventoryStock).values({
-          itemId: item.itemId,
-          areaId,
-          quantity: item.quantity || '1',
-          unit: item.unit,
+        // Insert stock + delete the list row atomically per item
+        await db.transaction(async (tx) => {
+          await tx.insert(inventoryStock).values({
+            itemId: item.itemId!,
+            areaId,
+            quantity: item.quantity || '1',
+            unit: item.unit,
+          });
+          await tx.delete(shoppingList).where(eq(shoppingList.id, item.id));
         });
 
-        // Delete the shopping list item
-        await db.delete(shoppingList).where(eq(shoppingList.id, item.id));
-
         movedCount++;
+      }
+
+      if (movedCount > 0) {
+        emitShoppingListUpdate(request.user!.householdId);
+        emitInventoryEvent(request.user!.householdId, { action: 'quantity_changed' });
       }
 
       return {
@@ -1594,6 +1767,7 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
         })
         .returning();
 
+      emitInventoryEvent(request.user!.householdId, { action: 'created' });
       return { success: true, data: { leftover } };
     }
   );
@@ -1630,6 +1804,7 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
 
       if (!updated) throw Errors.notFound('Leftover');
 
+      emitInventoryEvent(request.user!.householdId, { action: 'updated' });
       return { success: true, data: { leftover: updated } };
     }
   );
@@ -1648,6 +1823,7 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
           )
         );
 
+      emitInventoryEvent(request.user!.householdId, { action: 'deleted' });
       return { success: true, data: { message: 'Leftover deleted' } };
     }
   );
@@ -1670,6 +1846,7 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
 
       if (!updated) throw Errors.notFound('Leftover');
 
+      emitInventoryEvent(request.user!.householdId, { action: 'updated' });
       return { success: true, data: { leftover: updated } };
     }
   );
@@ -1679,7 +1856,7 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
   // Get confidence map for all items in the household
   app.get(
     '/confidence',
-    { preHandler: [authMiddleware, requireMember()] },
+    { preHandler: [authMiddleware, requireInventoryAccess('view')] },
     async (request) => {
       const map = await getInventoryConfidenceMap(request.user!.householdId);
       // Convert Map to plain object for JSON
@@ -1694,9 +1871,9 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
   // Get confidence for a single item
   app.get<{ Params: { id: string } }>(
     '/items/:id/confidence',
-    { preHandler: [authMiddleware, requireMember()] },
+    { preHandler: [authMiddleware, requireInventoryAccess('view')] },
     async (request) => {
-      const result = await getItemConfidence(request.params.id);
+      const result = await getItemConfidence(request.params.id, request.user!.householdId);
       if (!result) throw Errors.notFound('Item');
       return { success: true, data: result };
     }
@@ -1705,14 +1882,15 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
   // Ad-hoc deplete an item (not tied to a cooking session)
   app.post<{ Params: { id: string } }>(
     '/items/:id/deplete',
-    { preHandler: [authMiddleware, requireMember()] },
+    { preHandler: [authMiddleware, requireInventoryAccess('edit')] },
     async (request) => {
       const schema = z.object({
         quantity: z.number().positive(),
         unit: z.string().min(1),
       });
       const { quantity, unit } = schema.parse(request.body);
-      const plan = await depleteTranches(request.params.id, quantity, unit);
+      const plan = await depleteTranches(request.params.id, request.user!.householdId, quantity, unit);
+      emitInventoryEvent(request.user!.householdId, { itemId: request.params.id, action: 'quantity_changed' });
       return { success: true, data: plan };
     }
   );
@@ -1720,7 +1898,7 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
   // Reconcile an item ("I checked, I have X amount")
   app.post<{ Params: { id: string } }>(
     '/items/:id/reconcile',
-    { preHandler: [authMiddleware, requireMember()] },
+    { preHandler: [authMiddleware, requireInventoryAccess('edit')] },
     async (request) => {
       const schema = z.object({
         quantity: z.number().nonnegative(),
@@ -1728,7 +1906,8 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
         areaId: z.string().uuid(),
       });
       const { quantity, unit, areaId } = schema.parse(request.body);
-      await reconcileItem(request.params.id, quantity, unit, areaId, request.user!.id);
+      await reconcileItem(request.params.id, request.user!.householdId, quantity, unit, areaId, request.user!.id);
+      emitInventoryEvent(request.user!.householdId, { itemId: request.params.id, action: 'quantity_changed' });
       return { success: true, data: { message: 'Item reconciled' } };
     }
   );
@@ -1736,7 +1915,7 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
   // Mark item as out of stock (mid-cook discovery)
   app.post<{ Params: { id: string } }>(
     '/items/:id/out-of-stock',
-    { preHandler: [authMiddleware, requireMember()] },
+    { preHandler: [authMiddleware, requireInventoryAccess('edit')] },
     async (request) => {
       const schema = z.object({
         addToShoppingList: z.boolean().default(false),
@@ -1745,12 +1924,15 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
       });
       const body = schema.parse(request.body || {});
 
-      await markOutOfStock(request.params.id);
+      await markOutOfStock(request.params.id, request.user!.householdId);
 
       // Optionally add to shopping list
       if (body.addToShoppingList) {
         const item = await db.query.inventoryItems.findFirst({
-          where: eq(inventoryItems.id, request.params.id),
+          where: and(
+            eq(inventoryItems.id, request.params.id),
+            eq(inventoryItems.householdId, request.user!.householdId)
+          ),
         });
         if (item) {
           await db.insert(shoppingList).values({
@@ -1765,7 +1947,73 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
         }
       }
 
+      emitInventoryEvent(request.user!.householdId, { itemId: request.params.id, action: 'quantity_changed' });
+      if (body.addToShoppingList) {
+        emitShoppingListUpdate(request.user!.householdId);
+      }
       return { success: true, data: { message: 'Item marked out of stock' } };
+    }
+  );
+
+  // ===== LEARNED INGREDIENT NAMES =====
+  //
+  // Recipe import records an alias when the user links an ingredient to an
+  // item whose name differs, and receipt scanning reads the same table. These
+  // rules then apply silently to every future import, so the household needs a
+  // way to see and undo them — a wrong one (say "butter" -> "Unsalted Butter"
+  // when they stock both) otherwise keeps mislinking with no way to find out.
+
+  app.get(
+    '/ingredient-aliases',
+    { preHandler: [authMiddleware, requireInventoryAccess('view')] },
+    async (request) => {
+      const rows = await db
+        .select({
+          id: ingredientAliases.id,
+          aliasName: ingredientAliases.aliasName,
+          aliasType: ingredientAliases.aliasType,
+          createdAt: ingredientAliases.createdAt,
+          itemId: inventoryItems.id,
+          itemName: inventoryItems.name,
+        })
+        .from(ingredientAliases)
+        .innerJoin(inventoryItems, eq(inventoryItems.id, ingredientAliases.canonicalItemId))
+        .where(eq(ingredientAliases.householdId, request.user!.householdId))
+        .orderBy(ingredientAliases.aliasName);
+
+      return {
+        success: true,
+        data: {
+          aliases: rows.map((row) => ({
+            ...row,
+            // The stored key is a normalization artefact and can carry
+            // punctuation left behind by descriptor stripping (", chicken
+            // breast"). It's frozen — other modules read the table with the
+            // same normalizer — so it's tidied for display only.
+            displayName: row.aliasName.replace(/^[\s,;:-]+|[\s,;:-]+$/g, '') || row.aliasName,
+          })),
+        },
+      };
+    }
+  );
+
+  app.delete<{ Params: { id: string } }>(
+    '/ingredient-aliases/:id',
+    { preHandler: [authMiddleware, requireInventoryAccess('edit')] },
+    async (request) => {
+      const [deleted] = await db
+        .delete(ingredientAliases)
+        .where(
+          and(
+            eq(ingredientAliases.id, request.params.id),
+            eq(ingredientAliases.householdId, request.user!.householdId)
+          )
+        )
+        .returning({ id: ingredientAliases.id });
+
+      if (!deleted) throw Errors.notFound('Learned ingredient name');
+
+      return { success: true, data: { message: 'Learned name removed' } };
     }
   );
 }

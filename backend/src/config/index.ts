@@ -43,6 +43,12 @@ const envSchema = z.object({
   STORAGE_PATH: z.string().default('./storage'),
   MAX_UPLOAD_SIZE_MB: z.coerce.number().default(100),
   STORAGE_QUOTA_GB: z.coerce.number().optional(),
+  // Optional shell command run after each successful backup so the file can be
+  // copied off-host — backups otherwise live on the same disk as the database,
+  // so a single disk failure loses both. The command runs with the backup path
+  // in $BASIS_BACKUP_FILE and its directory in $BASIS_BACKUP_DIR, e.g.
+  //   BACKUP_REMOTE_CMD='rclone copy "$BASIS_BACKUP_FILE" remote:basis-backups/'
+  BACKUP_REMOTE_CMD: z.string().optional(),
 
   // Frontend (production single-port deployment)
   // When set, the backend serves the built frontend's dist/ at / and falls
@@ -79,6 +85,22 @@ const envSchema = z.object({
   // Development
   DISABLE_RATE_LIMIT: z.coerce.boolean().default(false),
   DISABLE_CSRF: z.coerce.boolean().default(false),
+  // Allow user-driven outbound fetches (recipe import) to reach private/
+  // loopback addresses. Off by default (SSRF guard); enable only in dev.
+  SSRF_ALLOW_PRIVATE: z.coerce.boolean().default(false),
+  // The admin Terminal page opens a freeform shell as the backend user. That
+  // is host-level access, appropriate for the intended single-household,
+  // one-owner-admin install. Set false to disable the freeform shell (e.g. if
+  // more than one household shares an install, where every admin would
+  // otherwise get a host shell). Fixed-argv installer commands are unaffected.
+  ENABLE_ADMIN_TERMINAL: z.coerce.boolean().default(true),
+
+  // Optional sink for automatic backend error telemetry. When set, unexpected
+  // 5xx errors and uncaught exceptions/rejections are POSTed as compact JSON
+  // (deduped) so operators aren't blind to what breaks in production. Point it
+  // at a webhook, a Sentry-compatible endpoint, a relay, etc.
+  ERROR_WEBHOOK_URL: z.string().url().optional(),
+  ERROR_WEBHOOK_SECRET: z.string().optional(),
 
   // Ollama connection (used by VLM-LLM service)
   OLLAMA_HOST: z.string().default('http://localhost:11434'),
@@ -98,11 +120,26 @@ const envSchema = z.object({
   HANDWRITING_OCR_API_URL: z.string().default('https://api.handwritingocr.com'),
 
   // Image parsing configuration
-  IMAGE_PARSE_PROVIDER: z.enum(['vlm-llm', 'handwriting-ocr', 'auto']).default('auto'),
+  IMAGE_PARSE_PROVIDER: z.enum(['vlm-llm', 'handwriting-ocr', 'ollama-vision', 'auto']).default('auto'),
+  // Generous on purpose: a real generate request blocks through the model load
+  // (Ollama reports it as load_duration inside the response), and a 5.5GB
+  // vision model off a cold disk can take a couple of minutes to come up.
   IMAGE_PARSE_TIMEOUT_MS: z.coerce.number().default(180000), // 3 minutes for CPU processing
   IMAGE_PARSE_MAX_SIZE_MB: z.coerce.number().default(10),
-  IMAGE_PARSE_SESSION_TTL_HOURS: z.coerce.number().default(24),
   IMAGE_PARSE_REQUIRE_AI: z.coerce.boolean().default(false),
+
+  // Receipt OCR / inventory import (Tesseract transcription + LLM structuring)
+  RECEIPT_MAX_SIZE_MB: z.coerce.number().default(15),
+  RECEIPT_OCR_LANG: z.string().default('eng'),
+  RECEIPT_OCR_TIMEOUT_MS: z.coerce.number().default(120000),
+  RECEIPT_STRUCTURE_TIMEOUT_MS: z.coerce.number().default(300000),
+  RECEIPT_IMAGE_RETENTION_DAYS: z.coerce.number().default(7),
+  RECEIPT_SCAN_RETENTION_DAYS: z.coerce.number().default(30),
+
+  // Basis Remote — the paid lastname.home-basis.com tunnel service. The box
+  // redeems claim codes and sends heartbeats against this control plane.
+  // Overridable so dev/e2e can point at a locally-run control plane.
+  BASIS_CLOUD_URL: z.string().url().default('https://home-basis.com'),
 
   // Bug reports — POSTed to a Cloudflare Worker relay (see
   // worker/bug-report-relay/) which holds the GitHub PAT and creates the

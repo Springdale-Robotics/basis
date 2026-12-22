@@ -29,7 +29,7 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
   });
 
   // Readiness probe (Kubernetes)
-  app.get('/ready', async (request, reply) => {
+  app.get('/ready', async (_request, reply) => {
     const checks: Record<string, { status: string; latency_ms?: number }> = {};
 
     // Check database
@@ -48,7 +48,10 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
       latency_ms: Date.now() - redisStart,
     };
 
-    // Check CRF ingredient parser
+    // Check CRF ingredient parser — reported for visibility but NOT part of
+    // readiness. It's an optional sidecar (install.sh treats it as degradable
+    // and the update watchdog probes /live); a monitor on /ready must not
+    // report the whole box unhealthy over a cosmetic parser being down.
     const crfStart = Date.now();
     const crfOk = await isCRFParserAvailable();
     checks.crf_parser = {
@@ -56,7 +59,7 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
       latency_ms: Date.now() - crfStart,
     };
 
-    const allOk = dbOk && redisOk && crfOk;
+    const allOk = dbOk && redisOk;
 
     if (!allOk) {
       reply.status(503);
@@ -121,7 +124,7 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
 
   // Prometheus metrics
   if (config.ENABLE_METRICS) {
-    app.get('/metrics', async (request, reply) => {
+    app.get('/metrics', async (_request, reply) => {
       const metrics = await getMetrics();
       reply.header('Content-Type', 'text/plain');
       return metrics;

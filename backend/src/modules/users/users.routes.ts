@@ -2,11 +2,12 @@ import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { db } from '../../config/database.js';
 import { users, userSettings } from '../../db/schema/index.js';
+import type { NotificationPreferences } from '../../db/schema/index.js';
 import { eq, and } from 'drizzle-orm';
 import { authMiddleware, requireAdmin } from '../../middleware/auth.middleware.js';
 import { Errors } from '../../lib/errors.js';
-import { changePassword } from '../auth/auth.service.js';
-import argon2 from 'argon2';
+import { changePassword, adminResetPassword } from '../auth/auth.service.js';
+import { passwordSchema } from '../../lib/validators.js';
 
 const updateUserSchema = z.object({
   displayName: z.string().min(1).max(255).optional(),
@@ -127,6 +128,27 @@ export async function usersRoutes(app: FastifyInstance): Promise<void> {
     }
   );
 
+  // Admin reset of a household member's password. This is the recovery path
+  // for a locked-out member — the instance has no mailer, so there is no
+  // emailed reset link. Revokes all of the member's sessions.
+  app.post<{ Params: { id: string } }>(
+    '/:id/reset-password',
+    { preHandler: [authMiddleware, requireAdmin()] },
+    async (request) => {
+      const { newPassword } = z.object({ newPassword: passwordSchema }).parse(request.body);
+
+      if (request.params.id === request.user!.id) {
+        throw Errors.validation(
+          'Use the change-password flow for your own account.'
+        );
+      }
+
+      await adminResetPassword(request.user!.householdId, request.params.id, newPassword);
+
+      return { success: true, data: { message: 'Password reset' } };
+    }
+  );
+
   // Get user settings
   app.get<{ Params: { id: string } }>(
     '/:id/settings',
@@ -179,7 +201,13 @@ export async function usersRoutes(app: FastifyInstance): Promise<void> {
       if (existing) {
         [settings] = await db
           .update(userSettings)
-          .set({ ...input, updatedAt: new Date() })
+          .set({
+            ...input,
+            notificationPreferences: input.notificationPreferences as
+              | NotificationPreferences
+              | undefined,
+            updatedAt: new Date(),
+          })
           .where(eq(userSettings.userId, request.params.id))
           .returning();
       } else {
@@ -188,6 +216,9 @@ export async function usersRoutes(app: FastifyInstance): Promise<void> {
           .values({
             userId: request.params.id,
             ...input,
+            notificationPreferences: input.notificationPreferences as
+              | NotificationPreferences
+              | undefined,
           })
           .returning();
       }

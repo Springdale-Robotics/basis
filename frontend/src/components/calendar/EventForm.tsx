@@ -1,3 +1,4 @@
+import { DEFAULT_COLOR, allDayDisplayEnd } from './calendar-utils';
 import { useEffect, useState, useMemo } from 'react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
@@ -27,6 +28,7 @@ import {
 } from '@/components/ui/collapsible';
 import { Switch } from '@/components/ui/switch';
 import { eventSchema, type EventFormData } from '@/types/forms';
+import { useDirtyCloseGuard } from '@/hooks/useDirtyCloseGuard';
 import type { CalendarEvent, Calendar } from '@/types/models';
 import { useTheme } from '@/hooks/useTheme';
 import { getColorForIndex, type ColorPalette } from '@/lib/theme-presets';
@@ -84,7 +86,7 @@ export function EventForm({
     if (calendar.colorIndex !== undefined && calendar.colorIndex >= 0) {
       return getColorForIndex(colorPalette as ColorPalette, calendar.colorIndex);
     }
-    return calendar.color || '#4A90D9';
+    return calendar.color || DEFAULT_COLOR;
   };
 
   const {
@@ -93,7 +95,7 @@ export function EventForm({
     setValue,
     watch,
     reset,
-    formState: { errors },
+    formState: { errors, isDirty },
   } = useForm<EventFormData>({
     resolver: zodResolver(eventSchema),
     defaultValues: event
@@ -101,7 +103,10 @@ export function EventForm({
           title: event.title,
           description: event.description || '',
           startTime: format(new Date(event.startTime), "yyyy-MM-dd'T'HH:mm"),
-          endTime: format(new Date(event.endTime), "yyyy-MM-dd'T'HH:mm"),
+          endTime: format(
+            event.allDay ? allDayDisplayEnd(event.endTime) : new Date(event.endTime),
+            "yyyy-MM-dd'T'HH:mm"
+          ),
           allDay: event.allDay,
           calendarId: event.calendarId,
           location: event.location || '',
@@ -180,7 +185,10 @@ export function EventForm({
           title: event.title,
           description: event.description || '',
           startTime: format(new Date(event.startTime), dateFormat),
-          endTime: format(new Date(event.endTime), dateFormat),
+          endTime: format(
+            event.allDay ? allDayDisplayEnd(event.endTime) : new Date(event.endTime),
+            dateFormat
+          ),
           allDay: event.allDay,
           calendarId: event.calendarId,
           location: event.location || '',
@@ -313,18 +321,33 @@ export function EventForm({
     reset();
   };
 
-  const handleClose = () => {
+  const doClose = () => {
     reset();
     setShowCustomRecurrence(false);
     onOpenChange(false);
   };
 
+  // Ask before discarding unsaved edits. Escape and outside-click both land
+  // in the Dialog's onOpenChange(false), so every close path is guarded.
+  const { requestClose, confirmDialog } = useDirtyCloseGuard({
+    isDirty,
+    onDiscard: doClose,
+    description: 'Your changes to this event will be discarded.',
+  });
+
   // Determine if this is a recurring event being edited
   const isRecurringEvent = isEditing && event?.recurrenceRule;
 
   return (
-    <Dialog open={open} onOpenChange={handleClose}>
-      <DialogContent className="sm:max-w-[500px] max-h-[90vh] overflow-y-auto">
+    <>
+    {confirmDialog}
+    <Dialog
+      open={open}
+      onOpenChange={(o) => {
+        if (!o) requestClose();
+      }}
+    >
+      <DialogContent className="sm:max-w-lg max-h-[90vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{isEditing ? 'Edit Event' : 'New Event'}</DialogTitle>
         </DialogHeader>
@@ -496,7 +519,7 @@ export function EventForm({
               </Button>
             )}
             <div className="flex gap-2 ml-auto">
-              <Button type="button" variant="outline" onClick={handleClose}>
+              <Button type="button" variant="outline" onClick={requestClose}>
                 Cancel
               </Button>
               <Button type="submit" disabled={isSubmitting}>
@@ -510,5 +533,6 @@ export function EventForm({
         </form>
       </DialogContent>
     </Dialog>
+    </>
   );
 }

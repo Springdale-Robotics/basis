@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto';
-import { eq, and, lt } from 'drizzle-orm';
+import { eq, and, lt, inArray } from 'drizzle-orm';
 import { mkdir, writeFile, readFile, unlink } from 'fs/promises';
 import { join } from 'path';
 import { db } from '../../config/database.js';
@@ -20,8 +20,8 @@ import {
 import { lists, listItems } from '../../db/schema/lists.js';
 import { recipes, recipeIngredients } from '../../db/schema/recipes.js';
 import { calendarEvents, calendars } from '../../db/schema/calendars.js';
-import { getVisionProvider, getVisionProviderStatus } from './ai-providers/index.js';
-import { detectContentType, buildExtractionPrompt } from './extractors/type-detector.js';
+import { getVisionProvider, getVisionProviderStatus, type VisionResult } from './ai-providers/index.js';
+import { detectContentType } from './extractors/type-detector.js';
 import { normalizeListContent, parseListFromText } from './extractors/list-extractor.js';
 import { normalizeRecipeContent, parseRecipeFromText } from './extractors/recipe-extractor.js';
 import { normalizeCalendarContent, parseCalendarFromText } from './extractors/calendar-extractor.js';
@@ -53,19 +53,22 @@ export async function createSession(
   householdId: string,
   userId: string,
   targetType?: ParsedContentType,
-  extractionMode: ExtractionMode = 'accurate'
+  extractionMode: ExtractionMode = 'accurate',
+  /** The photographing session this scan belongs to, already checked. */
+  batchId?: string,
+  /** What the photographer called this page. */
+  label?: string
 ): Promise<string> {
   const sessionId = randomUUID();
-  const expiresAt = new Date(Date.now() + config.IMAGE_PARSE_SESSION_TTL_HOURS * 60 * 60 * 1000);
-
   await db.insert(imageParseSessions).values({
     id: sessionId,
     householdId,
     userId,
+    batchId: batchId ?? null,
+    label: label?.trim() || null,
     status: 'uploading',
     selectedType: targetType,
     extractionMode,
-    expiresAt,
   });
 
   return sessionId;
@@ -229,50 +232,11 @@ export async function processImageWithAI(sessionId: string, householdId: string)
 
       await updateProcessingStage(sessionId, 'llm_done');
 
-      // Use structured result if available
-      if (result.structured) {
-        detectedType = result.structured.type as ParsedContentType;
-        confidence = result.structured.confidence;
-        parsedContent = normalizeParsedContent(detectedType, result.structured.data);
-
-        logger.info({
-          sessionId,
-          detectedType,
-          confidence,
-        }, 'Using structured output from combined endpoint');
-      } else {
-        // Fall back to heuristic parsing
-        const detected = detectContentType(rawText);
-        detectedType = detected.type;
-        confidence = detected.confidence;
-        parsedContent = parseFromRawText(detectedType, rawText);
-        warnings.push('No structured data from AI, using heuristic parsing');
-
-        // The recipe heuristic emits raw ingredient strings only. Run them
-        // through CRF so the user sees structured quantities/units when the
-        // parser is available; degrade gracefully with a warning otherwise.
-        if (parsedContent.type === 'recipe' && parsedContent.data.ingredients?.length) {
-          const { parseIngredientLinesViaCRF, INGREDIENT_PARSER_UNAVAILABLE_WARNING } =
-            await import('../recipes/recipe-import.service.js');
-          const rawLines = parsedContent.data.ingredients.map((i) => i.name);
-          const outcome = await parseIngredientLinesViaCRF(rawLines);
-          parsedContent.data.ingredients = outcome.ingredients.map((ing) => ({
-            name: ing.name,
-            quantity: ing.quantity,
-            unit: ing.unit,
-            confidence: outcome.degraded ? 0 : 0.75,
-          }));
-          if (outcome.degraded) {
-            warnings.push(INGREDIENT_PARSER_UNAVAILABLE_WARNING);
-          }
-        }
-
-        logger.info({
-          sessionId,
-          detectedType,
-          confidence,
-        }, 'Falling back to heuristic parsing');
-      }
+      const structured = await structureVisionResult(result, sessionId);
+      detectedType = structured.detectedType;
+      confidence = structured.confidence;
+      parsedContent = structured.parsedContent;
+      warnings.push(...structured.warnings);
     } catch (parseError) {
       logger.error({ sessionId, error: parseError }, 'Combined parsing failed');
       throw parseError;
@@ -511,7 +475,7 @@ export async function confirmSession(
 
   try {
     switch (selectedType) {
-      case 'list':
+      case 'list': {
         const listIds = await createListFromContent(
           parsedContent.data as ParsedListContent,
           householdId,
@@ -520,8 +484,9 @@ export async function confirmSession(
         );
         createdIds.push(...listIds);
         break;
+      }
 
-      case 'recipe':
+      case 'recipe': {
         const recipeId = await createRecipeFromContent(
           parsedContent.data as ParsedRecipeContent,
           householdId,
@@ -530,8 +495,9 @@ export async function confirmSession(
         );
         createdIds.push(recipeId);
         break;
+      }
 
-      case 'calendar_event':
+      case 'calendar_event': {
         const eventIds = await createEventsFromContent(
           parsedContent.data as ParsedCalendarContent,
           householdId,
@@ -540,6 +506,7 @@ export async function confirmSession(
         );
         createdIds.push(...eventIds);
         break;
+      }
 
       default:
         throw Errors.validation(`Cannot create entities from type: ${selectedType}`);
@@ -597,32 +564,58 @@ export async function cancelSession(sessionId: string, householdId: string): Pro
 }
 
 /**
- * Clean up expired sessions and their image files
+ * Remove scans that were never going to become anything.
+ *
+ * What this deliberately does NOT touch is the point of it. A photographed
+ * recipe card ends up in `review` and stays there: the import harvests the
+ * text and creates the recipe through the ordinary text path, so the image
+ * session is never confirmed. The photograph is then the only copy — nothing
+ * copies it onto the recipe — and for a handwritten card that image may be the
+ * most valuable thing in the household's account. Neither `review` nor
+ * `confirmed` is collected here at any age.
+ *
+ * What is left over is genuinely dead: scans that failed, scans the user
+ * cancelled, and uploads that never got anywhere because a process died
+ * mid-flight. A job still claiming to be `processing` a week later is not
+ * processing.
+ *
+ * The predecessor deleted on `expires_at < now`, where expires_at was creation
+ * plus a day, regardless of status. It was exported and never called, which is
+ * the only reason it never destroyed anyone's recipe cards.
  */
-export async function cleanupExpiredSessions(): Promise<number> {
-  const expired = await db.query.imageParseSessions.findMany({
-    where: lt(imageParseSessions.expiresAt, new Date()),
+const ABANDONED_AFTER_DAYS = 7;
+
+export async function cleanupAbandonedImageScans(): Promise<number> {
+  const cutoff = new Date(Date.now() - ABANDONED_AFTER_DAYS * 24 * 60 * 60 * 1000);
+
+  const abandoned = await db.query.imageParseSessions.findMany({
+    where: and(
+      inArray(imageParseSessions.status, ['failed', 'cancelled', 'uploading', 'processing']),
+      lt(imageParseSessions.updatedAt, cutoff)
+    ),
   });
 
-  for (const session of expired) {
+  if (abandoned.length === 0) return 0;
+
+  for (const session of abandoned) {
     if (session.originalImagePath) {
       try {
         await unlink(session.originalImagePath);
       } catch {
-        // File may already be deleted
+        // Already gone, which is the outcome we wanted anyway.
       }
     }
   }
 
-  if (expired.length > 0) {
-    await db
-      .delete(imageParseSessions)
-      .where(lt(imageParseSessions.expiresAt, new Date()));
+  await db.delete(imageParseSessions).where(
+    inArray(
+      imageParseSessions.id,
+      abandoned.map((session) => session.id)
+    )
+  );
 
-    logger.info({ count: expired.length }, 'Cleaned up expired image parse sessions');
-  }
-
-  return expired.length;
+  logger.info({ count: abandoned.length }, 'Cleaned up abandoned image scans');
+  return abandoned.length;
 }
 
 /**
@@ -638,6 +631,74 @@ export async function getAIStatus(): Promise<{
 }
 
 // Helper functions
+
+/**
+ * Turn a vision provider's result into the parsed content a scan shows: use the
+ * provider's structure when it gave one, else detect the type and parse the
+ * raw text. Exported so the photo-import eval runs exactly this code.
+ */
+export async function structureVisionResult(
+  result: VisionResult,
+  sessionId?: string
+): Promise<{ detectedType: ParsedContentType; confidence: number; parsedContent: ParsedContent; warnings: string[] }> {
+  const warnings: string[] = [];
+  let detectedType: ParsedContentType;
+  let confidence: number;
+  let parsedContent: ParsedContent;
+
+  if (result.structured) {
+    detectedType = result.structured.type as ParsedContentType;
+    confidence = result.structured.confidence;
+    parsedContent = normalizeParsedContent(detectedType, result.structured.data);
+    // Providers that return ingredient lines as written (Claude) leave the
+    // quantity/unit split to the CRF parser, like the heuristic path.
+    await addIngredientQuantities(parsedContent, warnings);
+    logger.info({ sessionId, detectedType, confidence }, 'Using structured output from combined endpoint');
+  } else {
+    const detected = detectContentType(result.rawText);
+    detectedType = detected.type;
+    confidence = detected.confidence;
+    parsedContent = parseFromRawText(detectedType, result.rawText);
+    warnings.push('No structured data from AI, using heuristic parsing');
+    // The recipe heuristic emits raw ingredient strings only.
+    await addIngredientQuantities(parsedContent, warnings);
+    logger.info({ sessionId, detectedType, confidence }, 'Falling back to heuristic parsing');
+  }
+
+  return { detectedType, confidence, parsedContent, warnings };
+}
+
+/**
+ * Split recipe ingredient lines that arrived without quantities ("1½ tsp.
+ * baking powder") into quantity / unit / name with the CRF parser. Leaves
+ * ingredients alone when the provider already supplied quantities. Degrades
+ * with a warning when the parser is unavailable.
+ */
+export async function addIngredientQuantities(parsedContent: ParsedContent, warnings: string[]): Promise<void> {
+  if (parsedContent.type !== 'recipe' || !parsedContent.data.ingredients?.length) return;
+  const unquantified = parsedContent.data.ingredients.every((i) => i.quantity == null && !i.unit);
+  if (!unquantified) return;
+
+  const { parseIngredientLinesViaCRF, INGREDIENT_PARSER_UNAVAILABLE_WARNING } = await import(
+    '../recipes/recipe-import.service.js'
+  );
+  const lines = parsedContent.data.ingredients.map((i) => i.name);
+  const outcome = await parseIngredientLinesViaCRF(lines);
+  parsedContent.data.ingredients = outcome.ingredients.map((ing, i) => ({
+    // The line as written. The review text uses it, so the import parses the
+    // same words this did; rebuilt from the pieces it lost "(8 oz)", "large",
+    // and the card's own abbreviations ("1-½C" came back as "1.5 cup").
+    text: lines[i],
+    name: ing.name,
+    quantity: ing.quantity,
+    unit: ing.unit,
+    // Preparation words the parser splits off ("finely grated") — dropping
+    // them turned "3c. finely grated zucchini" into "3 cup zucchini".
+    notes: ing.notes,
+    confidence: outcome.degraded ? 0 : 0.75,
+  }));
+  if (outcome.degraded) warnings.push(INGREDIENT_PARSER_UNAVAILABLE_WARNING);
+}
 
 function normalizeParsedContent(type: ParsedContentType, data: unknown): ParsedContent {
   switch (type) {
@@ -663,90 +724,6 @@ function parseFromRawText(type: ParsedContentType, rawText: string): ParsedConte
     default:
       return { type: 'unknown', data: { rawText } };
   }
-}
-
-/**
- * Validate that LLM returned the expected structure for a content type.
- * Returns false if the LLM returned an array instead of an object,
- * or if required fields are missing.
- */
-function isValidLlmStructure(data: unknown, expectedType: ParsedContentType): boolean {
-  // Must be an object, not an array
-  if (!data || typeof data !== 'object' || Array.isArray(data)) {
-    return false;
-  }
-
-  const obj = data as Record<string, unknown>;
-
-  // Check for required fields based on type
-  switch (expectedType) {
-    case 'recipe':
-      // Recipe must have ingredients array
-      return 'ingredients' in obj && Array.isArray(obj.ingredients);
-
-    case 'list':
-      // List must have items array
-      return 'items' in obj && Array.isArray(obj.items);
-
-    case 'calendar_event':
-      // Calendar must have events array
-      return 'events' in obj && Array.isArray(obj.events);
-
-    default:
-      return true;
-  }
-}
-
-/**
- * Hybrid parsing: Use heuristic parser for structure but salvage ingredients from LLM array.
- * This handles cases where the LLM returns just the ingredients as an array instead of
- * a full recipe object.
- */
-function parseFromRawTextWithLlmIngredients(
-  rawText: string,
-  llmIngredients: unknown[]
-): ParsedContent {
-  // Start with heuristic parsing for title, instructions, etc.
-  const heuristicResult = parseRecipeFromText(rawText);
-
-  // Try to extract valid ingredients from the LLM array
-  const validIngredients: typeof heuristicResult.ingredients = [];
-
-  for (const item of llmIngredients) {
-    if (item && typeof item === 'object' && !Array.isArray(item)) {
-      const ing = item as Record<string, unknown>;
-      const name = (ing.name as string) || (ing.ingredient as string);
-
-      if (name && typeof name === 'string') {
-        validIngredients.push({
-          name: name.trim(),
-          quantity: typeof ing.quantity === 'number' ? ing.quantity : undefined,
-          unit: typeof ing.unit === 'string' ? ing.unit : undefined,
-          notes: typeof ing.notes === 'string' ? ing.notes : undefined,
-          confidence: typeof ing.confidence === 'number' ? ing.confidence : 0.8,
-        });
-      }
-    }
-  }
-
-  // Use LLM ingredients if they look better than heuristic ones
-  // (more items, or items with quantities)
-  const llmHasQuantities = validIngredients.some(i => i.quantity !== undefined);
-  const heuristicHasQuantities = heuristicResult.ingredients.some(i => i.quantity !== undefined);
-
-  if (
-    validIngredients.length > 0 &&
-    (validIngredients.length >= heuristicResult.ingredients.length || llmHasQuantities && !heuristicHasQuantities)
-  ) {
-    logger.info({
-      llmCount: validIngredients.length,
-      heuristicCount: heuristicResult.ingredients.length,
-      usingLlm: true,
-    }, 'Using LLM ingredients over heuristic');
-    heuristicResult.ingredients = validIngredients;
-  }
-
-  return { type: 'recipe', data: heuristicResult };
 }
 
 async function createListFromContent(

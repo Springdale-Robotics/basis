@@ -1,7 +1,7 @@
+import { randomUUID } from 'crypto';
 import { Queue, Worker, Job } from 'bullmq';
 import { redis } from '../config/redis.js';
 import { logger } from '../lib/logger.js';
-import { config } from '../config/index.js';
 
 // Job queues
 export const notificationQueue = new Queue('notifications', {
@@ -13,32 +13,6 @@ export const notificationQueue = new Queue('notifications', {
     backoff: {
       type: 'exponential',
       delay: 1000,
-    },
-  },
-});
-
-export const syncQueue = new Queue('sync', {
-  connection: redis,
-  defaultJobOptions: {
-    removeOnComplete: 100,
-    removeOnFail: 500,
-    attempts: 5,
-    backoff: {
-      type: 'exponential',
-      delay: 2000,
-    },
-  },
-});
-
-export const backupQueue = new Queue('backup', {
-  connection: redis,
-  defaultJobOptions: {
-    removeOnComplete: 50,
-    removeOnFail: 100,
-    attempts: 3,
-    backoff: {
-      type: 'exponential',
-      delay: 5000,
     },
   },
 });
@@ -91,6 +65,32 @@ export const calendarSyncQueue = new Queue('calendar-sync', {
   },
 });
 
+export const calendarOutboundQueue = new Queue('calendar-outbound', {
+  connection: redis,
+  defaultJobOptions: {
+    // Immediate removal, not a retained count. queueOutboundSweep below uses
+    // a fixed per-calendar job id on purpose (that's what serialises
+    // sweeps), but BullMQ's addStandardJob dedups an `add()` against any
+    // retained job sharing that id — completed or failed — and silently
+    // drops the enqueue instead of queueing a new one (see the
+    // queueReceiptReprocess comment further down for the same trap hit
+    // before). removeOnComplete/removeOnFail: 50 here would mean the first
+    // sweep for a calendar runs, its record survives, and every hourly
+    // enqueue after that is a silent no-op forever. `true` removes the job
+    // the moment it settles, so the id is free for the next tick.
+    removeOnComplete: true,
+    removeOnFail: true,
+    // No retries: processCalendarOutboundJob never throws for a per-item
+    // failure (that's what the `failed` count in its result is for), so a
+    // thrown error here means something outside any single item's control —
+    // a bad calendar row, a code bug. Retrying that automatically just
+    // re-runs into the same wall; better to surface it once via the
+    // 'failed' handler below and let the next hourly-tick enqueue retry
+    // fresh.
+    attempts: 1,
+  },
+});
+
 export const mediaQueue = new Queue('media', {
   connection: redis,
   defaultJobOptions: {
@@ -114,6 +114,15 @@ export const imageParseQueue = new Queue('image-parse', {
       type: 'exponential',
       delay: 2000,
     },
+  },
+});
+
+export const receiptQueue = new Queue('receipts', {
+  connection: redis,
+  defaultJobOptions: {
+    removeOnComplete: 50,
+    removeOnFail: 100,
+    attempts: 2,
   },
 });
 
@@ -142,29 +151,15 @@ export interface NotificationJobData {
   data?: Record<string, unknown>;
 }
 
-export interface SyncJobData {
-  fromHouseholdId: string;
-  toHouseholdId: string;
-  resourceType: string;
-  resourceId: string;
-  operation: 'share' | 'update' | 'delete';
-}
-
-export interface BackupJobData {
-  householdId: string;
-  scheduleId?: string;
-  includeFiles: boolean;
-  encryptionKey?: string;
-}
-
 export interface CleanupJobData {
-  type: 'expired_sessions' | 'old_notifications' | 'old_audit_logs' | 'orphaned_files' | 'old_leftovers';
+  type: 'expired_sessions' | 'old_notifications' | 'old_audit_logs' | 'orphaned_files' | 'old_leftovers' | 'old_receipt_scans' | 'old_import_sessions' | 'abandoned_image_scans';
   householdId?: string;
 }
 
 export interface InventoryJobData {
-  type: 'check_low_stock' | 'check_expiring' | 'check_leftovers_expiring' | 'update_quantities';
-  householdId: string;
+  type: 'check_low_stock' | 'check_expiring' | 'check_leftovers_expiring';
+  // Omitted for the recurring jobs, which run the check for every household.
+  householdId?: string;
 }
 
 export interface CalendarReminderJobData {
@@ -175,6 +170,10 @@ export interface CalendarSyncJobData {
   type: 'sync_all' | 'sync_single';
   calendarId?: string;
   householdId?: string;
+}
+
+export interface CalendarOutboundJobData {
+  calendarId: string;
 }
 
 export interface MediaJobData {
@@ -192,6 +191,11 @@ export interface ImageParseJobData {
 
 export interface BugReportJobData {
   reportId: string;
+}
+
+export interface ReceiptJobData {
+  scanId: string;
+  householdId: string;
 }
 
 // Initialize workers
@@ -214,42 +218,6 @@ export async function initializeWorkers(): Promise<void> {
 
   notificationWorker.on('failed', (job, error) => {
     logger.error({ jobId: job?.id, type: job?.name, error }, 'Notification job failed');
-  });
-
-  // Sync worker
-  const syncWorker = new Worker(
-    'sync',
-    async (job: Job<SyncJobData>) => {
-      const { processSyncJob } = await import('./sync.worker.js');
-      return processSyncJob(job);
-    },
-    { connection: redis, concurrency: 3 }
-  );
-
-  syncWorker.on('completed', (job) => {
-    logger.debug({ jobId: job.id, type: job.name }, 'Sync job completed');
-  });
-
-  syncWorker.on('failed', (job, error) => {
-    logger.error({ jobId: job?.id, type: job?.name, error }, 'Sync job failed');
-  });
-
-  // Backup worker
-  const backupWorker = new Worker(
-    'backup',
-    async (job: Job<BackupJobData>) => {
-      const { processBackupJob } = await import('./backup.worker.js');
-      return processBackupJob(job);
-    },
-    { connection: redis, concurrency: 1 }
-  );
-
-  backupWorker.on('completed', (job) => {
-    logger.info({ jobId: job.id, householdId: job.data.householdId }, 'Backup job completed');
-  });
-
-  backupWorker.on('failed', (job, error) => {
-    logger.error({ jobId: job?.id, householdId: job?.data.householdId, error }, 'Backup job failed');
   });
 
   // Cleanup worker
@@ -324,6 +292,29 @@ export async function initializeWorkers(): Promise<void> {
     logger.error({ jobId: job?.id, error }, 'Calendar sync job failed');
   });
 
+  // Calendar outbound worker — pushes local changes to Google. Concurrency
+  // above 1 is safe here in a way it isn't for calendarSyncWorker: per-
+  // calendar exclusivity comes from the job id (`calendar-outbound:<id>`),
+  // which BullMQ refuses to duplicate while a job with that id is waiting or
+  // active, so raising this only lets *different* calendars sweep in
+  // parallel.
+  const calendarOutboundWorker = new Worker(
+    'calendar-outbound',
+    async (job: Job<CalendarOutboundJobData>) => {
+      const { processCalendarOutboundJob } = await import('./calendar-outbound.worker.js');
+      return processCalendarOutboundJob(job);
+    },
+    { connection: redis, concurrency: 3 }
+  );
+
+  calendarOutboundWorker.on('completed', (job, result) => {
+    logger.info({ jobId: job.id, result }, 'Calendar outbound sweep completed');
+  });
+
+  calendarOutboundWorker.on('failed', (job, error) => {
+    logger.error({ jobId: job?.id, error }, 'Calendar outbound sweep failed');
+  });
+
   // Media worker
   const mediaWorker = new Worker(
     'media',
@@ -349,7 +340,12 @@ export async function initializeWorkers(): Promise<void> {
       const { processImageParseJob } = await import('./image-parse.worker.js');
       return processImageParseJob(job);
     },
-    { connection: redis, concurrency: 2 }
+    // One at a time: these run a local vision model on a single GPU, and two
+    // concurrent 7B inferences on an 8GB card contend for VRAM rather than
+    // going faster — the second used to come back empty in under 400ms.
+    // Serialising also makes the batch progress counter advance one photo at a
+    // time, which is what the UI implies anyway.
+    { connection: redis, concurrency: 1 }
   );
 
   imageParseWorker.on('completed', (job) => {
@@ -378,7 +374,25 @@ export async function initializeWorkers(): Promise<void> {
     logger.error({ jobId: job?.id, reportId: job?.data.reportId, error }, 'Bug report delivery failed');
   });
 
-  workers = [notificationWorker, syncWorker, backupWorker, cleanupWorker, inventoryWorker, calendarReminderWorker, calendarSyncWorker, mediaWorker, imageParseWorker, bugReportWorker];
+  // Receipt scan worker
+  const receiptWorker = new Worker(
+    'receipts',
+    async (job: Job<ReceiptJobData>) => {
+      const { processReceiptJob } = await import('./receipts.worker.js');
+      return processReceiptJob(job);
+    },
+    { connection: redis, concurrency: 1 }
+  );
+
+  receiptWorker.on('completed', (job) => {
+    logger.info({ jobId: job.id, scanId: job.data.scanId }, 'Receipt scan job completed');
+  });
+
+  receiptWorker.on('failed', (job, error) => {
+    logger.error({ jobId: job?.id, scanId: job?.data.scanId, error }, 'Receipt scan job failed');
+  });
+
+  workers = [notificationWorker, cleanupWorker, inventoryWorker, calendarReminderWorker, calendarSyncWorker, calendarOutboundWorker, mediaWorker, imageParseWorker, bugReportWorker, receiptWorker];
   logger.info('Background workers initialized');
 }
 
@@ -424,6 +438,58 @@ export async function scheduleRecurringJobs(): Promise<void> {
     }
   );
 
+  // Prune receipt scan images and abandoned reviews weekly
+  await cleanupQueue.add(
+    'old_receipt_scans',
+    { type: 'old_receipt_scans' },
+    {
+      repeat: { pattern: '0 5 * * 0' }, // Every Sunday at 5 AM
+      jobId: 'cleanup:old_receipt_scans',
+    }
+  );
+
+  // Sweep finished and expired recipe import sessions daily. Each row holds
+  // its full source — for a PDF import that is a multi-megabyte base64 blob —
+  // and nothing had ever deleted them.
+  // Scans that failed, were cancelled, or died mid-upload. Deliberately not
+  // review/confirmed ones — for a photographed recipe card that file is the
+  // only copy of the photograph.
+  await cleanupQueue.add(
+    'abandoned_image_scans',
+    { type: 'abandoned_image_scans' },
+    {
+      repeat: { pattern: '0 6 * * *' }, // Daily at 6 AM
+      jobId: 'cleanup:abandoned_image_scans',
+    }
+  );
+
+  await cleanupQueue.add(
+    'old_import_sessions',
+    { type: 'old_import_sessions' },
+    {
+      repeat: { pattern: '0 5 * * *' }, // Daily at 5 AM
+      jobId: 'cleanup:old_import_sessions',
+    }
+  );
+
+  // Inventory checks — daily, across all households (the processor iterates
+  // households when no householdId is supplied).
+  await inventoryQueue.add(
+    'check_low_stock',
+    { type: 'check_low_stock' },
+    { repeat: { pattern: '0 8 * * *' }, jobId: 'inventory:low_stock' } // Daily 8 AM
+  );
+  await inventoryQueue.add(
+    'check_expiring',
+    { type: 'check_expiring' },
+    { repeat: { pattern: '0 9 * * *' }, jobId: 'inventory:expiring' } // Daily 9 AM
+  );
+  await inventoryQueue.add(
+    'check_leftovers_expiring',
+    { type: 'check_leftovers_expiring' },
+    { repeat: { pattern: '0 9 * * *' }, jobId: 'inventory:leftovers_expiring' } // Daily 9 AM
+  );
+
   // Check calendar reminders every minute
   await calendarReminderQueue.add(
     'check_reminders',
@@ -452,6 +518,13 @@ export async function scheduleRecurringJobs(): Promise<void> {
   startTailscaleHealthWorker();
   await scheduleTailscaleHealthJob();
 
+  // Daily full-database backup — no-op (warns) when pg_dump isn't installed.
+  const { scheduleSystemBackupJob, startSystemBackupWorker } = await import(
+    './system-backup.worker.js'
+  );
+  startSystemBackupWorker();
+  await scheduleSystemBackupJob();
+
   logger.info('Recurring jobs scheduled');
 }
 
@@ -462,15 +535,15 @@ export async function shutdownWorkers(): Promise<void> {
   await Promise.all(workers.map((worker) => worker.close()));
 
   await notificationQueue.close();
-  await syncQueue.close();
-  await backupQueue.close();
   await cleanupQueue.close();
   await inventoryQueue.close();
   await calendarReminderQueue.close();
   await calendarSyncQueue.close();
+  await calendarOutboundQueue.close();
   await mediaQueue.close();
   await imageParseQueue.close();
   await bugReportQueue.close();
+  await receiptQueue.close();
 
   logger.info('All workers shut down');
 }
@@ -480,24 +553,12 @@ export async function queueNotification(data: NotificationJobData): Promise<void
   await notificationQueue.add(data.type, data);
 }
 
-// Helper to add sync job
-export async function queueSync(data: SyncJobData): Promise<void> {
-  await syncQueue.add(data.operation, data, {
-    jobId: `sync:${data.resourceType}:${data.resourceId}:${data.toHouseholdId}`,
-  });
-}
-
-// Helper to add backup job
-export async function queueBackup(data: BackupJobData): Promise<void> {
-  await backupQueue.add('backup', data, {
-    jobId: `backup:${data.householdId}:${Date.now()}`,
-  });
-}
-
 // Helper to add inventory check job
 export async function queueInventoryCheck(householdId: string, type: InventoryJobData['type']): Promise<void> {
+  // NB: custom job ids must not contain ':' — bullmq >=5.66 rejects them
+  // (repeat-job ids above are exempt; the scheduler generates its own keys).
   await inventoryQueue.add(type, { type, householdId }, {
-    jobId: `inventory:${type}:${householdId}`,
+    jobId: `inventory-${type}-${householdId}`,
   });
 }
 
@@ -508,14 +569,36 @@ export async function queueCalendarSync(calendarId: string, householdId: string)
     calendarId,
     householdId,
   }, {
-    jobId: `calendar:sync:${calendarId}:${Date.now()}`,
+    jobId: `calendar-sync-${calendarId}-${Date.now()}`,
   });
+}
+
+/**
+ * Ask for a calendar's pending local changes to be pushed to Google.
+ *
+ * The fixed job id (no timestamp, unlike queueCalendarSync above) is what
+ * serialises sweeps per calendar: BullMQ refuses a second job sharing a live
+ * id, so two edits in quick succession collapse into one sweep rather than
+ * queueing twice. That dedupe only holds while the job is waiting — once it
+ * goes active a same-id enqueue is dropped, not queued — so the sweep itself
+ * loops until discovery comes back empty, which is what actually closes the
+ * "edit landed mid-sweep" window.
+ *
+ * Hyphen-separated, not colon-separated (see queueInventoryCheck's NB above):
+ * bullmq >=5.66 rejects ':' in a custom job id outright.
+ */
+export async function queueOutboundSweep(calendarId: string): Promise<void> {
+  await calendarOutboundQueue.add(
+    'sweep',
+    { calendarId },
+    { jobId: `calendar-outbound-${calendarId}` }
+  );
 }
 
 // Helper to queue media processing jobs
 export async function queueMediaJob(data: MediaJobData): Promise<void> {
   await mediaQueue.add(data.type, data, {
-    jobId: `media:${data.type}:${data.fileId}`,
+    jobId: `media-${data.type}-${data.fileId}`,
   });
 }
 
@@ -530,7 +613,31 @@ export async function queueImageParse(data: ImageParseJobData): Promise<void> {
 export async function queueBugReportDelivery(reportId: string): Promise<void> {
   await bugReportQueue.add('deliver', { reportId }, {
     // jobId scoped so a re-submit of the same row replaces the previous attempt
-    jobId: `bug-report:${reportId}`,
+    jobId: `bug-report-${reportId}`,
+  });
+}
+
+// Helper to queue a receipt scan parse. Pinned to a per-scan id so two rapid
+// enqueues of a freshly-created scan collapse into one job.
+export async function queueReceiptParse(data: ReceiptJobData): Promise<void> {
+  await receiptQueue.add('parse', data, {
+    // NB: bullmq >=5.66 rejects ':' in custom job ids (see queueInventoryCheck).
+    jobId: `receipt-${data.scanId}`,
+  });
+}
+
+// Helper to re-queue a receipt scan parse (the /reprocess route). Deliberately
+// NOT `queueReceiptParse`: `receiptQueue` keeps recently finished jobs around
+// (removeOnComplete: 50, removeOnFail: 100), so the original `receipt-<id>`
+// job's hash typically still exists — BullMQ's addStandardJob dedups on job
+// id existence and returns early *without enqueuing* when it finds a match
+// (see node_modules/bullmq/dist/cjs/scripts/addStandardJob-9.js,
+// handleDuplicatedJob). Reusing that id here would make reprocess a silent
+// no-op: the scan flips to 'processing' in the DB but nothing ever runs it.
+// A fresh, unique id per reprocess attempt guarantees the job actually lands.
+export async function queueReceiptReprocess(data: ReceiptJobData): Promise<void> {
+  await receiptQueue.add('parse', data, {
+    jobId: `receipt-retry-${data.scanId}-${randomUUID()}`,
   });
 }
 

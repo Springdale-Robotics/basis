@@ -8,6 +8,139 @@
       "when": 1779939689688,
       "tag": "0000_jazzy_rawhide_kid",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1783124356613,
+      "tag": "0001_add_users_email_unique",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1783128745127,
+      "tag": "0002_drop_federation",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1783200000000,
+      "tag": "0003_add_hot_path_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1783200100000,
+      "tag": "0004_calendar_sync_triggers",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1783307100000,
+      "tag": "0005_rewards_unique_user",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1783307200000,
+      "tag": "0006_synced_calendars_readonly",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1783312800000,
+      "tag": "0007_rls_foundation",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1783312900000,
+      "tag": "0008_rls_all_tables",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1783400000000,
+      "tag": "0009_preserve_authored_content",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1786000000000,
+      "tag": "0010_receipt_scanning",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1786000100000,
+      "tag": "0011_receipt_link_description",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1786400000000,
+      "tag": "0012_system_settings",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1786500000000,
+      "tag": "0013_import_session_failed_status",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1786586400000,
+      "tag": "0014_image_scan_retention",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "7",
+      "when": 1786672800000,
+      "tag": "0015_recipe_source_photos",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1786759200000,
+      "tag": "0016_recipe_import_batches",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1786845600000,
+      "tag": "0017_scan_label",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1787106000000,
+      "tag": "0018_calendar_outbound_sync",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1787109600000,
+      "tag": "0019_unlock_google_calendars",
+      "breakpoints": true
     }
   ]
 }

@@ -2,7 +2,7 @@ import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { and, eq, isNull, or } from 'drizzle-orm';
 import { basicAuthMiddleware } from '../../middleware/basic-auth.middleware.js';
 import { logger } from '../../lib/logger.js';
-import { db } from '../../config/database.js';
+import { db, beginRequestDbContext } from '../../config/database.js';
 import { calendarEvents, calendars } from '../../db/schema/index.js';
 import {
   filterAccessibleCalendars,
@@ -80,6 +80,21 @@ export async function caldavRoutes(app: FastifyInstance): Promise<void> {
 
   // Content type parsers are registered globally in app.ts so this prefix
   // and /.well-known/caldav share the same XML/text/calendar handling.
+
+  // RLS: establish the per-request DB context holder early (onRequest, so it
+  // propagates to handlers), then basicAuthMiddleware fills in the household's
+  // RLS connection once the app-password is verified, and onResponse releases
+  // it. Mirrors the apiScope wiring in app.ts so CalDAV gets the same DB-level
+  // tenancy backstop as the cookie API.
+  app.addHook('onRequest', async () => {
+    beginRequestDbContext();
+  });
+  app.addHook('onResponse', async (request) => {
+    if (request.rlsRelease) {
+      await request.rlsRelease();
+      request.rlsRelease = undefined;
+    }
+  });
 
 
   // ─── OPTIONS — capability advertisement ───────────────────────────────
@@ -259,20 +274,6 @@ export async function caldavRoutes(app: FastifyInstance): Promise<void> {
     },
   });
 
-  // ─── Stubs for the rest (3e–3g will fill these in) ────────────────────
-  const notImplemented = async (request: FastifyRequest, reply: FastifyReply) => {
-    setDavHeaders(reply);
-    logger.debug(
-      { method: request.method, url: request.url, user: request.user?.email },
-      'CalDAV method stubbed'
-    );
-    reply.code(501).send({
-      error: 'Not Implemented',
-      method: request.method,
-      message: 'This CalDAV method is not yet implemented on this server.',
-    });
-  };
-
   // ─── GET event resource ────────────────────────────────────────────────
   app.route({
     method: 'GET',
@@ -382,7 +383,7 @@ export async function caldavRoutes(app: FastifyInstance): Promise<void> {
           .send({ error: 'Invalid VCALENDAR', detail: (err as Error).message });
         return;
       }
-      const master = await applyPutBody(request.params.calendarId, resourceId, parsed);
+      const master = await applyPutBody(request.params.calendarId, resourceId, parsed, user.id);
       const newEtag = eventEtag(master.id, master.revision);
       setDavHeaders(reply);
       reply
@@ -818,15 +819,19 @@ async function handleSyncCollection(
       );
     }
   }
-  // Append the new sync-token at the end.
-  const tail = `  <d:sync-token>http://homemanager/sync/${syncState.syncToken}</d:sync-token>`;
-  const xml = multistatus(responses) + tail;
+  // RFC 6578: the new sync-token is a child of multistatus. Appending it
+  // after </d:multistatus> produced content-after-root XML that strict
+  // clients (iOS, DAVx5) reject, silently breaking incremental sync.
+  responses.push(
+    `  <d:sync-token>http://homemanager/sync/${syncState.syncToken}</d:sync-token>`
+  );
+  const xml = multistatus(responses);
   setDavHeaders(reply);
   reply.code(207).type('application/xml; charset=utf-8').send(xml);
 }
 
 async function handleCalendarMultiget(
-  request: FastifyRequest,
+  _request: FastifyRequest,
   reply: FastifyReply,
   calendarId: string,
   _calHref: string,
@@ -885,7 +890,7 @@ async function handleCalendarMultiget(
 }
 
 async function handleCalendarQuery(
-  request: FastifyRequest,
+  _request: FastifyRequest,
   reply: FastifyReply,
   calendarId: string,
   calHref: string,

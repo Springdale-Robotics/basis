@@ -10,11 +10,12 @@ import {
   Link as LinkIcon,
   Clock,
   Check,
+  KeyRound,
 } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
+import { UserAvatar } from '@/components/shared/UserAvatar';
 import { Skeleton } from '@/components/ui/skeleton';
 import {
   DropdownMenu,
@@ -31,16 +32,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
+import { ConfirmDialog } from '@/components/shared/ConfirmDialog';
 import {
   Select,
   SelectContent,
@@ -49,7 +41,9 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Label } from '@/components/ui/label';
+import { Input } from '@/components/ui/input';
 import { householdsApi, type MemberInvite } from '@/api/households';
+import { usersApi } from '@/api/users';
 import { toast } from '@/hooks/useToast';
 import { getErrorMessage } from '@/lib/api-error';
 import { copyToClipboard } from '@/lib/clipboard';
@@ -69,15 +63,6 @@ const ROLE_DESCRIPTIONS: Record<UserRole, string> = {
   kid: 'Limited access, suitable for children',
   visitor: 'View-only access to most features',
 };
-
-function getInitials(name: string): string {
-  return name
-    .split(' ')
-    .map((n) => n[0])
-    .join('')
-    .toUpperCase()
-    .slice(0, 2);
-}
 
 function getExpiryText(expiresAt: string): string {
   const expiry = new Date(expiresAt);
@@ -102,9 +87,11 @@ export function MembersSettingsPage() {
   const [changeRoleDialogOpen, setChangeRoleDialogOpen] = useState(false);
   const [removeMemberDialogOpen, setRemoveMemberDialogOpen] = useState(false);
   const [revokeInviteDialogOpen, setRevokeInviteDialogOpen] = useState(false);
+  const [resetPasswordDialogOpen, setResetPasswordDialogOpen] = useState(false);
   const [selectedMember, setSelectedMember] = useState<User | null>(null);
   const [selectedInvite, setSelectedInvite] = useState<MemberInvite | null>(null);
   const [newRole, setNewRole] = useState<UserRole>('member');
+  const [newPassword, setNewPassword] = useState('');
   const [copiedInviteId, setCopiedInviteId] = useState<string | null>(null);
 
   const isAdmin = user?.role === 'admin';
@@ -169,6 +156,24 @@ export function MembersSettingsPage() {
     },
   });
 
+  // Admin reset of a member's password
+  const resetPasswordMutation = useMutation({
+    mutationFn: ({ userId, password }: { userId: string; password: string }) =>
+      usersApi.resetPassword(userId, password),
+    onSuccess: () => {
+      toast({
+        title: 'Password reset',
+        description: 'The member was signed out everywhere. Share the new password with them.',
+      });
+      setResetPasswordDialogOpen(false);
+      setSelectedMember(null);
+      setNewPassword('');
+    },
+    onError: (err) => {
+      toast({ title: 'Error', description: getErrorMessage(err), variant: 'destructive' });
+    },
+  });
+
   // Revoke invite mutation
   const revokeInviteMutation = useMutation({
     mutationFn: householdsApi.revokeInvite,
@@ -205,6 +210,12 @@ export function MembersSettingsPage() {
     setRemoveMemberDialogOpen(true);
   };
 
+  const handleOpenResetPassword = (member: User) => {
+    setSelectedMember(member);
+    setNewPassword('');
+    setResetPasswordDialogOpen(true);
+  };
+
   const handleOpenRevokeInvite = (invite: MemberInvite) => {
     setSelectedInvite(invite);
     setRevokeInviteDialogOpen(true);
@@ -238,10 +249,7 @@ export function MembersSettingsPage() {
                 className="flex items-center justify-between rounded-lg border p-4"
               >
                 <div className="flex items-center gap-4">
-                  <Avatar>
-                    <AvatarImage src={member.avatarUrl} />
-                    <AvatarFallback>{getInitials(member.displayName)}</AvatarFallback>
-                  </Avatar>
+                  <UserAvatar user={member} size="lg" />
                   <div>
                     <div className="flex items-center gap-2">
                       <span className="font-medium">{member.displayName}</span>
@@ -267,6 +275,10 @@ export function MembersSettingsPage() {
                         <DropdownMenuItem onClick={() => handleOpenChangeRole(member)}>
                           <Shield className="mr-2 h-4 w-4" />
                           Change Role
+                        </DropdownMenuItem>
+                        <DropdownMenuItem onClick={() => handleOpenResetPassword(member)}>
+                          <KeyRound className="mr-2 h-4 w-4" />
+                          Reset Password
                         </DropdownMenuItem>
                         <DropdownMenuSeparator />
                         <DropdownMenuItem
@@ -466,65 +478,84 @@ export function MembersSettingsPage() {
         </DialogContent>
       </Dialog>
 
-      {/* Remove Member Confirmation */}
-      <AlertDialog open={removeMemberDialogOpen} onOpenChange={setRemoveMemberDialogOpen}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Remove Member</AlertDialogTitle>
-            <AlertDialogDescription>
-              Are you sure you want to remove {selectedMember?.displayName} from your
-              household? This action cannot be undone.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+      {/* Reset Password Dialog */}
+      <Dialog open={resetPasswordDialogOpen} onOpenChange={setResetPasswordDialogOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Reset Password</DialogTitle>
+            <DialogDescription>
+              Set a new password for {selectedMember?.displayName}. They'll be signed
+              out of all their devices — share the new password with them directly.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4 py-4">
+            <div className="space-y-2">
+              <Label htmlFor="new-member-password">New password</Label>
+              <Input
+                id="new-member-password"
+                type="text"
+                autoComplete="off"
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                placeholder="At least 8 characters"
+              />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setResetPasswordDialogOpen(false)}>
+              Cancel
+            </Button>
+            <Button
               onClick={() => {
                 if (selectedMember) {
-                  removeMemberMutation.mutate(selectedMember.id);
+                  resetPasswordMutation.mutate({
+                    userId: selectedMember.id,
+                    password: newPassword,
+                  });
                 }
               }}
-              disabled={removeMemberMutation.isPending}
+              disabled={resetPasswordMutation.isPending || newPassword.length < 8}
             >
-              {removeMemberMutation.isPending && (
+              {resetPasswordMutation.isPending && (
                 <Loader2 className="mr-2 h-4 w-4 animate-spin" />
               )}
-              Remove
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+              Reset Password
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Remove Member Confirmation */}
+      <ConfirmDialog
+        open={removeMemberDialogOpen}
+        onOpenChange={setRemoveMemberDialogOpen}
+        title="Remove Member"
+        description={`Remove ${selectedMember?.displayName} from your household? They'll lose access immediately. Recipes, lists, tasks and other shared content they created will stay (no longer shown as theirs); their personal data — sessions, rewards, and notifications — is deleted. This can't be undone.`}
+        confirmText="Remove"
+        variant="destructive"
+        isPending={removeMemberMutation.isPending}
+        onConfirm={() => {
+          if (selectedMember) {
+            removeMemberMutation.mutate(selectedMember.id);
+          }
+        }}
+      />
 
       {/* Revoke Invite Confirmation */}
-      <AlertDialog open={revokeInviteDialogOpen} onOpenChange={setRevokeInviteDialogOpen}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Revoke Invite</AlertDialogTitle>
-            <AlertDialogDescription>
-              Are you sure you want to revoke this invite? Anyone with this link will no
-              longer be able to join your household.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-              onClick={() => {
-                if (selectedInvite) {
-                  revokeInviteMutation.mutate(selectedInvite.id);
-                }
-              }}
-              disabled={revokeInviteMutation.isPending}
-            >
-              {revokeInviteMutation.isPending && (
-                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-              )}
-              Revoke
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmDialog
+        open={revokeInviteDialogOpen}
+        onOpenChange={setRevokeInviteDialogOpen}
+        title="Revoke Invite"
+        description="Are you sure you want to revoke this invite? Anyone with this link will no longer be able to join your household."
+        confirmText="Revoke"
+        variant="destructive"
+        isPending={revokeInviteMutation.isPending}
+        onConfirm={() => {
+          if (selectedInvite) {
+            revokeInviteMutation.mutate(selectedInvite.id);
+          }
+        }}
+      />
     </div>
   );
 }

@@ -37,6 +37,13 @@ export function formatOcrForEditing(rawText: string | null, parsedContent: Parse
     sections.push('Ingredients');
     if (data.ingredients && data.ingredients.length > 0) {
       for (const ing of data.ingredients) {
+        // Prefer the line as written: rebuilding it from the parsed pieces
+        // loses whatever the parser didn't capture ("(8 oz)", "large") and
+        // rewrites the card's abbreviations ("1-½C" became "1.5 cup").
+        if (ing.text?.trim()) {
+          sections.push(ing.text.trim());
+          continue;
+        }
         const parts: string[] = [];
         if (ing.quantity != null) parts.push(String(ing.quantity));
         if (ing.unit) parts.push(ing.unit);
@@ -58,21 +65,23 @@ export function formatOcrForEditing(rawText: string | null, parsedContent: Parse
     return sections.join('\n');
   }
 
-  // No structured data — use raw text, but ensure section headers exist
+  // No structured data — show the text as read.
+  //
+  // This used to append "Ingredients / (move ingredient lines here)" and the
+  // same for instructions, meant as guidance. It destroyed the recipe: the
+  // parser anchors its ingredients section at the first heading it finds, so
+  // the placeholder lines became the entire recipe — one ingredient reading
+  // "(move ingredient lines here)" and one step reading "(move instruction
+  // lines here)" — and everything actually transcribed was dropped. The
+  // multi-photo path hits this every time, since it deliberately passes no
+  // structured data (per-page structure would conflict across pages).
+  //
+  // Appending bare headings instead would be no better: an "Ingredients"
+  // heading at the end of the text anchors the section at the end of the
+  // text. The backend infers the split from the content, so hand it the
+  // content.
   if (rawText) {
-    const hasIngredients = /^ingredients?$/im.test(rawText);
-    const hasInstructions = /^(instructions?|directions?|method|steps?)$/im.test(rawText);
-
-    // If headers are already present, return as-is
-    if (hasIngredients && hasInstructions) {
-      return rawText;
-    }
-
-    // Add missing headers as guidance
-    const lines = [rawText, ''];
-    if (!hasIngredients) lines.push('Ingredients', '(move ingredient lines here)', '');
-    if (!hasInstructions) lines.push('Instructions', '(move instruction lines here)', '');
-    return lines.join('\n');
+    return rawText;
   }
 
   // Nothing at all
@@ -80,8 +89,14 @@ export function formatOcrForEditing(rawText: string | null, parsedContent: Parse
 }
 
 /**
- * Simple ingredient name normalization for deduplication on the frontend.
- * Mirrors the backend's normalizeIngredientName() logic.
+ * Fallback grouping key for ingredient matches that predate the server sending
+ * `dedupeKey` (sessions created before that change, which live for a week).
+ *
+ * This claimed to mirror the backend and didn't — no plural stemming, and it
+ * strips everything after a comma — so bulk review listed "onion" and "onions"
+ * as two separate things to link, and updating one didn't reach the other.
+ * Prefer `match.dedupeKey`; a second implementation of a matching rule only
+ * ever drifts again.
  */
 export function normalizeIngredientName(name: string): string {
   return name
@@ -96,7 +111,14 @@ export function normalizeIngredientName(name: string): string {
 
 interface MatchWithConfidence {
   parsedName: string;
+  /** Server-computed grouping key; absent on sessions created before it existed. */
+  dedupeKey?: string;
   confidence?: number;
+}
+
+/** Group two ingredient mentions together iff they mean the same thing. */
+export function dedupeKeyFor(match: MatchWithConfidence): string {
+  return match.dedupeKey || normalizeIngredientName(match.parsedName);
 }
 
 export interface DedupedMatchGroup<M extends MatchWithConfidence> {
@@ -123,7 +145,7 @@ export function deduplicateIngredientMatches<M extends MatchWithConfidence>(
   const grouped = new Map<string, DedupedMatchGroup<M>>();
   for (const [sessionId, matches] of perSessionMatches) {
     for (const match of matches) {
-      const key = normalizeIngredientName(match.parsedName);
+      const key = dedupeKeyFor(match);
       const existing = grouped.get(key);
       if (existing) {
         existing.recipeCount++;
@@ -138,4 +160,26 @@ export function deduplicateIngredientMatches<M extends MatchWithConfidence>(
     }
   }
   return grouped;
+}
+
+/**
+ * Text for the review box when a recipe was photographed across one or more
+ * pages (front and back of a card, a page that spills over).
+ *
+ * One page: its structured formatting. Several: the raw text joined in page
+ * order — per-page structure would conflict, and the method often runs across
+ * the pages ("Add 1 c." / "cheese, both corns…") — led by the first page's
+ * structured title. Without that title the parser takes the card's whole
+ * first line, attribution and all ("Spoon Bread —Robin Ames").
+ */
+export function combinePagesForEditing(
+  pages: Array<{ rawText: string; parsedContent: ParsedContent | null }>
+): string {
+  if (pages.length === 1) return formatOcrForEditing(pages[0].rawText, pages[0].parsedContent);
+
+  const combined = formatOcrForEditing(pages.map((p) => p.rawText).filter(Boolean).join('\n\n'), null);
+  const title = pages
+    .map((p) => (p.parsedContent?.type === 'recipe' ? (p.parsedContent.data as ParsedRecipeContent).title?.trim() : ''))
+    .find(Boolean);
+  return title ? `${title}\n\n${combined}` : combined;
 }
