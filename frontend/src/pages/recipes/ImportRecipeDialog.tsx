@@ -19,7 +19,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { recipesApi, type IngredientMatch, type ImportSession, type ParsedRecipe, type ParseMethod } from '@/api/recipes';
 import { imageParseApi, type ParsedContent } from '@/api/image-parse';
-import { formatOcrForEditing } from '@/lib/recipe-utils';
+import { combinePagesForEditing } from '@/lib/recipe-utils';
 import { inventoryApi } from '@/api/inventory';
 import { cn } from '@/lib/utils';
 import { getErrorMessage } from '@/lib/api-error';
@@ -28,6 +28,7 @@ import { IngredientMatchRow } from './IngredientMatchRow';
 import { BulkIngredientActions } from './BulkIngredientActions';
 import { BulkImportRecipeDialog } from './BulkImportRecipeDialog';
 import { ReconcileIngredientsDialog } from '@/components/recipes/ReconcileIngredientsDialog';
+import { QuantityInput } from '@/components/recipes/QuantityInput';
 import { useIngredientReconciliation } from '@/hooks/useIngredientReconciliation';
 import { useInventoryTier } from '@/hooks/useInventoryTier';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -507,14 +508,7 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
         setImagePageProgress(files.length > 1 ? { done: index + 1, total: files.length } : null);
       }
 
-      if (pages.length === 1) {
-        setImageRawText(formatOcrForEditing(pages[0].rawText, pages[0].parsedContent));
-      } else {
-        // Structured data is per-page and would conflict across pages, so the
-        // combined text is formatted from raw and the user tidies the seam.
-        const combined = pages.map(p => p.rawText).filter(Boolean).join('\n\n');
-        setImageRawText(formatOcrForEditing(combined, null));
-      }
+      setImageRawText(combinePagesForEditing(pages));
       setParseWarnings([...new Set(pages.flatMap(p => p.warnings))]);
       // Only now. Held until the read succeeds so a failure leaves the photos
       // in place to retry — clearing them up front is what turned every
@@ -1044,13 +1038,13 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
                             // impossible.
                             setPendingPhotos(prev => [...prev, ...files]);
                           }}
-                          accept="image/jpeg,image/png,image/gif,image/webp,image/heic"
+                          accept="image/jpeg,image/png,image/gif,image/webp"
                           multiple
                           title="Add recipe photos"
                           description="Add one photo, or several. You'll choose what they are next."
                         />
                         <p className="text-xs text-muted-foreground">
-                          JPG, PNG, GIF, WebP or HEIC, up to 10MB each.
+                          JPG, PNG, GIF or WebP, up to 10MB each.
                         </p>
                       </div>
                     )}
@@ -1332,14 +1326,14 @@ export function ImportRecipeDialog({ open, onOpenChange, onSuccess, defaultTab, 
                         <CardContent className="p-3 max-h-48 overflow-y-auto space-y-2">
                           {(overrides.ingredients || recipe.ingredients).map((ing, i) => (
                             <div key={i} className="flex items-center gap-1.5">
-                              <Input
+                              <QuantityInput
                                 className="w-16 h-8 text-xs px-2"
                                 placeholder="Qty"
-                                value={ing.quantity ?? ''}
-                                onChange={(e) => {
+                                value={ing.quantity}
+                                onValueChange={(quantity) => {
                                   const current = (overrides.ingredients) || [...recipe.ingredients];
                                   const updated = [...current];
-                                  updated[i] = { ...updated[i], quantity: e.target.value ? parseFloat(e.target.value) : undefined };
+                                  updated[i] = { ...updated[i], quantity };
                                   setOverrides(prev => ({ ...prev, ingredients: updated }))
 ;
                                 }}
