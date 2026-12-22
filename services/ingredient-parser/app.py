@@ -88,7 +88,19 @@ async def parse_ingredients(body: ParseIngredientsRequest):
                 else:
                     name = str(parsed.name)
 
+            # The parser files words like "large" (and sometimes an
+            # abbreviation it can't place, such as "sq.") under size, which
+            # this used to drop: "2 large eggs" was saved as "2 eggs".
+            if parsed.name and parsed.size and getattr(parsed.size, "text", ""):
+                name = f"{parsed.size.text} {name}"
+
             notes_parts = []
+            # A second amount, as in "1 can (8 oz.) corn", was dropped too.
+            extra_amounts = [
+                a.text for a in (parsed.amount or [])[1:] if getattr(a, "text", "")
+            ]
+            if extra_amounts:
+                notes_parts.append(", ".join(extra_amounts))
             if parsed.preparation:
                 notes_parts.append(
                     parsed.preparation.text

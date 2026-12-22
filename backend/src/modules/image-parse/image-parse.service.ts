@@ -672,8 +672,13 @@ export async function addIngredientQuantities(parsedContent: ParsedContent, warn
   const { parseIngredientLinesViaCRF, INGREDIENT_PARSER_UNAVAILABLE_WARNING } = await import(
     '../recipes/recipe-import.service.js'
   );
-  const outcome = await parseIngredientLinesViaCRF(parsedContent.data.ingredients.map((i) => i.name));
-  parsedContent.data.ingredients = outcome.ingredients.map((ing) => ({
+  const lines = parsedContent.data.ingredients.map((i) => i.name);
+  const outcome = await parseIngredientLinesViaCRF(lines);
+  parsedContent.data.ingredients = outcome.ingredients.map((ing, i) => ({
+    // The line as written. The review text uses it, so the import parses the
+    // same words this did; rebuilt from the pieces it lost "(8 oz)", "large",
+    // and the card's own abbreviations ("1-½C" came back as "1.5 cup").
+    text: lines[i],
     name: ing.name,
     quantity: ing.quantity,
     unit: ing.unit,
