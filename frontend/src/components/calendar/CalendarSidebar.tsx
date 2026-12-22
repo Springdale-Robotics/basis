@@ -1,19 +1,19 @@
-import { Plus, Settings, Share2, RefreshCw, AlertCircle, Users } from 'lucide-react';
+import { DEFAULT_COLOR } from './calendar-utils';
+import { Plus, Settings, Share2, RefreshCw, AlertCircle } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Separator } from '@/components/ui/separator';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
-import { cn } from '@/lib/utils';
+import { cn, hoverAction } from '@/lib/utils';
 import { useTheme } from '@/hooks/useTheme';
 import { getColorForIndex, type ColorPalette } from '@/lib/theme-presets';
 import type { Calendar } from '@/types/models';
-import { calendarsApi, type SharedCalendar } from '@/api/calendars';
+import { calendarsApi } from '@/api/calendars';
 
 interface CalendarSidebarProps {
   calendars: Calendar[];
-  sharedCalendars?: SharedCalendar[];
   visibleCalendars: string[];
   onToggleCalendar: (calendarId: string) => void;
   onCreateCalendar: () => void;
@@ -23,7 +23,6 @@ interface CalendarSidebarProps {
 
 export function CalendarSidebar({
   calendars,
-  sharedCalendars = [],
   visibleCalendars,
   onToggleCalendar,
   onCreateCalendar,
@@ -35,11 +34,11 @@ export function CalendarSidebar({
   const syncedCalendars = calendars.filter((cal) => cal.syncProvider);
 
   // Helper to get calendar color from colorIndex
-  const getCalendarColor = (calendar: Calendar | SharedCalendar): string => {
+  const getCalendarColor = (calendar: Calendar): string => {
     if (calendar.colorIndex !== undefined && calendar.colorIndex >= 0) {
       return getColorForIndex(colorPalette as ColorPalette, calendar.colorIndex);
     }
-    return calendar.color || '#4A90D9';
+    return calendar.color || DEFAULT_COLOR;
   };
 
   return (
@@ -101,32 +100,6 @@ export function CalendarSidebar({
                 </div>
               </>
             )}
-
-            {sharedCalendars.length > 0 && (
-              <>
-                <Separator />
-                <div>
-                  <h3 className="text-sm font-medium text-muted-foreground mb-2 flex items-center gap-1">
-                    <Users className="h-3 w-3" />
-                    Shared with Me
-                  </h3>
-                  <div className="space-y-1">
-                    {sharedCalendars.map((calendar) => (
-                      <CalendarItem
-                        key={calendar.id}
-                        calendar={calendar}
-                        calendarColor={getCalendarColor(calendar)}
-                        isVisible={visibleCalendars.includes(calendar.id)}
-                        onToggle={() => onToggleCalendar(calendar.id)}
-                        onEdit={() => onEditCalendar(calendar)}
-                        isShared
-                        sharedByName={calendar.sharedBy.householdName}
-                      />
-                    ))}
-                  </div>
-                </div>
-              </>
-            )}
           </div>
         </ScrollArea>
       </div>
@@ -142,8 +115,6 @@ interface CalendarItemProps {
   onEdit: () => void;
   onShare?: () => void;
   isSynced?: boolean;
-  isShared?: boolean;
-  sharedByName?: string;
 }
 
 function CalendarItem({
@@ -154,8 +125,6 @@ function CalendarItem({
   onEdit,
   onShare,
   isSynced,
-  isShared,
-  sharedByName,
 }: CalendarItemProps) {
   const getSyncStatusIndicator = () => {
     if (!isSynced) return null;
@@ -180,7 +149,7 @@ function CalendarItem({
         return (
           <Tooltip>
             <TooltipTrigger asChild>
-              <div className="h-2 w-2 rounded-full bg-green-500 shrink-0" />
+              <div className="h-2 w-2 rounded-full bg-success shrink-0" />
             </TooltipTrigger>
             <TooltipContent>
               <p>Synced recently</p>
@@ -214,25 +183,15 @@ function CalendarItem({
             backgroundColor: isVisible ? calendarColor : 'transparent',
           }}
         />
-        <AccessTooltip calendarId={calendar.id} disabled={isShared || isSynced}>
+        <AccessTooltip calendarId={calendar.id} disabled={isSynced}>
           <span className={cn('text-sm truncate cursor-default', !isVisible && 'text-muted-foreground')}>
             {calendar.name}
           </span>
         </AccessTooltip>
         {isSynced && getSyncStatusIndicator()}
-        {isShared && sharedByName && (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Users className="h-3 w-3 text-muted-foreground shrink-0" />
-            </TooltipTrigger>
-            <TooltipContent>
-              <p>Shared by {sharedByName}</p>
-            </TooltipContent>
-          </Tooltip>
-        )}
       </div>
-      <div className="flex items-center opacity-0 group-hover:opacity-100">
-        {onShare && !isShared && (
+      <div className={cn('flex items-center', hoverAction)}>
+        {onShare && (
           <Button
             variant="ghost"
             size="icon"

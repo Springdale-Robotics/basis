@@ -1,6 +1,6 @@
 import { Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '@/hooks/useAuth';
-import { Loader2 } from 'lucide-react';
+import { LoadingSpinner } from '@/components/shared/LoadingSpinner';
 import type { ReactNode } from 'react';
 
 interface ProtectedRouteProps {
@@ -14,13 +14,23 @@ export function ProtectedRoute({ children }: ProtectedRouteProps) {
   if (isLoading) {
     return (
       <div className="flex h-screen items-center justify-center">
-        <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
+        <LoadingSpinner size="lg" />
       </div>
     );
   }
 
   if (!isAuthenticated) {
-    return <Navigate to="/login" state={{ from: location.pathname }} replace />;
+    // The whole address, not just the path. Recording only the pathname threw
+    // away the query string, so any link carrying one — a photographing
+    // session to resume, a calendar tab, a token — arrived stripped of the
+    // thing that made it a link to somewhere in particular.
+    return (
+      <Navigate
+        to="/login"
+        state={{ from: `${location.pathname}${location.search}${location.hash}` }}
+        replace
+      />
+    );
   }
 
   return <>{children}</>;

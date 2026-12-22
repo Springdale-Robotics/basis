@@ -1,3 +1,4 @@
+import { DEFAULT_COLOR } from '@/components/calendar/calendar-utils';
 import { useState, useEffect } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useSearchParams, Link } from 'react-router-dom';
@@ -15,6 +16,8 @@ import {
   Palette,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { Alert, AlertTitle, AlertDescription } from '@/components/ui/alert';
+import { LoadingSpinner } from '@/components/shared/LoadingSpinner';
 import {
   Card,
   CardContent,
@@ -41,7 +44,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
 import { Separator } from '@/components/ui/separator';
-import { calendarsApi } from '@/api/calendars';
+import { calendarsApi, relayHandoffUrl } from '@/api/calendars';
 import type { Calendar } from '@/types/models';
 import { formatDistanceToNow } from 'date-fns';
 import { toast } from '@/hooks/useToast';
@@ -49,6 +52,7 @@ import { useTheme } from '@/hooks/useTheme';
 import { COLOR_PALETTES, getColorForIndex, type ColorPalette } from '@/lib/theme-presets';
 import { CalendarForm } from '@/components/calendar/CalendarForm';
 import { AppPasswordsCard } from '@/components/profile/AppPasswordsCard';
+import { FileSourcePicker } from '@/components/shared/FileSourcePicker';
 import { cn } from '@/lib/utils';
 
 const colorPaletteEntries = Object.entries(COLOR_PALETTES) as [ColorPalette, (typeof COLOR_PALETTES)[ColorPalette]][];
@@ -63,7 +67,7 @@ export function CalendarSettingsPage() {
     if (calendar.colorIndex !== undefined && calendar.colorIndex >= 0) {
       return getColorForIndex(colorPalette as ColorPalette, calendar.colorIndex);
     }
-    return calendar.color || '#4A90D9';
+    return calendar.color || DEFAULT_COLOR;
   };
 
   // Dialog states
@@ -72,9 +76,10 @@ export function CalendarSettingsPage() {
   const [selectedGoogleCalendar, setSelectedGoogleCalendar] = useState('');
   const [selectedOutlookCalendar, setSelectedOutlookCalendar] = useState('');
   const [calendarName, setCalendarName] = useState('');
-  const [calendarColor, setCalendarColor] = useState('#3B82F6');
+  const [calendarColor, setCalendarColor] = useState(DEFAULT_COLOR);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [importFile, setImportFile] = useState<File | null>(null);
+  const [importFilePickerOpen, setImportFilePickerOpen] = useState(false);
   const [importCalendarId, setImportCalendarId] = useState('');
   const [editingCalendar, setEditingCalendar] = useState<Calendar | null>(null);
 
@@ -114,10 +119,17 @@ export function CalendarSettingsPage() {
   });
 
   // Get provider calendars
-  const { data: googleCalendars, isLoading: loadingGoogleCalendars } = useQuery({
+  const {
+    data: googleCalendars,
+    isLoading: loadingGoogleCalendars,
+    error: googleCalendarsError,
+  } = useQuery({
     queryKey: ['google-calendars'],
     queryFn: calendarsApi.getGoogleCalendars,
     enabled: googleSelectOpen,
+    // Google's refusals here are actionable by the household (Calendar API
+    // not enabled, consent revoked). Retrying just delays showing them.
+    retry: false,
   });
 
   const { data: outlookCalendars, isLoading: loadingOutlookCalendars } = useQuery({
@@ -130,7 +142,15 @@ export function CalendarSettingsPage() {
   const connectGoogleMutation = useMutation({
     mutationFn: calendarsApi.startGoogleConnect,
     onSuccess: (data) => {
-      window.location.href = data.authUrl;
+      try {
+        window.location.href = relayHandoffUrl(data.relayStart, data.authUrl);
+      } catch (err) {
+        toast({
+          title: 'Connection Failed',
+          description: err instanceof Error ? err.message : 'Could not start Google Calendar connection.',
+          variant: 'destructive',
+        });
+      }
     },
     onError: () => {
       toast({
@@ -277,7 +297,7 @@ export function CalendarSettingsPage() {
     setSelectedGoogleCalendar('');
     setSelectedOutlookCalendar('');
     setCalendarName('');
-    setCalendarColor('#3B82F6');
+    setCalendarColor(DEFAULT_COLOR);
   };
 
   const calendars = calendarsData?.calendars || [];
@@ -419,7 +439,7 @@ export function CalendarSettingsPage() {
         <CardContent>
           {loadingCalendars ? (
             <div className="flex items-center justify-center py-8">
-              <Loader2 className="h-8 w-8 animate-spin" />
+              <LoadingSpinner size="lg" />
             </div>
           ) : syncedCalendars.length === 0 ? (
             <p className="text-muted-foreground text-sm">
@@ -453,6 +473,24 @@ export function CalendarSettingsPage() {
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
+          {/* Only relevant once Google is actually configured — otherwise a
+              household importing an ICS file or connecting Outlook sees
+              Google Cloud console advice for an integration it can't even
+              use yet. */}
+          {isGoogleConfigured && (
+            <Alert className="mb-4">
+              <AlertCircle className="h-4 w-4" />
+              <AlertTitle>Set your consent screen to &ldquo;In production&rdquo; first</AlertTitle>
+              <AlertDescription>
+                While a Google Cloud project is on &ldquo;Testing&rdquo;, Google expires access seven
+                days after you connect and your calendar quietly stops syncing. You will also need to
+                add this as an authorised redirect URI on your OAuth client:{' '}
+                <code className="rounded bg-muted px-1 py-0.5 text-xs">
+                  https://connect.home-basis.com/oauth/google
+                </code>
+              </AlertDescription>
+            </Alert>
+          )}
           <div className="flex flex-wrap gap-3">
             {/* Google Calendar */}
             <Button
@@ -627,8 +665,22 @@ export function CalendarSettingsPage() {
 
           {loadingGoogleCalendars ? (
             <div className="flex items-center justify-center py-8">
-              <Loader2 className="h-8 w-8 animate-spin" />
+              <LoadingSpinner size="lg" />
             </div>
+          ) : googleCalendarsError ? (
+            // Without this the dropdown simply renders empty, which is what a
+            // household saw when their Google Cloud project had not enabled
+            // the Calendar API — Google said exactly what to do and nobody
+            // ever saw it.
+            <Alert variant="destructive">
+              <AlertCircle className="h-4 w-4" />
+              <AlertTitle>Could not load your Google calendars</AlertTitle>
+              <AlertDescription className="whitespace-pre-wrap break-words">
+                {googleCalendarsError instanceof Error
+                  ? googleCalendarsError.message
+                  : 'Google did not return your calendar list. Try connecting again.'}
+              </AlertDescription>
+            </Alert>
           ) : (
             <div className="space-y-4">
               <div className="space-y-2">
@@ -707,7 +759,7 @@ export function CalendarSettingsPage() {
 
           {loadingOutlookCalendars ? (
             <div className="flex items-center justify-center py-8">
-              <Loader2 className="h-8 w-8 animate-spin" />
+              <LoadingSpinner size="lg" />
             </div>
           ) : (
             <div className="space-y-4">
@@ -771,6 +823,7 @@ export function CalendarSettingsPage() {
         setImportDialogOpen(open);
         if (!open) {
           setImportFile(null);
+          setImportFilePickerOpen(false);
           setImportCalendarId('');
         }
       }}>
@@ -807,10 +860,22 @@ export function CalendarSettingsPage() {
 
             <div className="space-y-2">
               <Label>ICS File</Label>
-              <Input
-                type="file"
+              <Button
+                type="button"
+                variant="outline"
+                className="w-full justify-start font-normal"
+                onClick={() => setImportFilePickerOpen(true)}
+              >
+                <Upload className="mr-2 h-4 w-4" />
+                {importFile ? importFile.name : 'Choose an ICS file...'}
+              </Button>
+              <FileSourcePicker
+                open={importFilePickerOpen}
+                onOpenChange={setImportFilePickerOpen}
+                onSelect={(files) => setImportFile(files[0] || null)}
                 accept=".ics,text/calendar"
-                onChange={(e) => setImportFile(e.target.files?.[0] || null)}
+                title="Add ICS file"
+                description="Import events from a calendar export."
               />
             </div>
           </div>
@@ -882,7 +947,7 @@ function SyncedCalendarItem({
       const lastSync = new Date(calendar.lastSyncAt);
       const hoursSince = (Date.now() - lastSync.getTime()) / (1000 * 60 * 60);
       if (hoursSince < 2) {
-        return <Badge variant="default" className="bg-green-500">Synced</Badge>;
+        return <Badge variant="default" className="bg-success text-success-foreground">Synced</Badge>;
       }
     }
     return <Badge variant="secondary">Pending</Badge>;
@@ -988,7 +1053,7 @@ function CalendarNameColorInputs({
           <Input
             value={color}
             onChange={(e) => onColorChange(e.target.value)}
-            placeholder="#3B82F6"
+            placeholder={DEFAULT_COLOR}
             className="flex-1"
           />
         </div>

@@ -4,16 +4,28 @@ import { db } from '../../config/database.js';
 import {
   recipes,
   recipeIngredients,
+  recipeImportSessions,
   mealPlans,
   activeCookingSessions,
   inventoryStock,
   inventoryItems,
   shoppingList,
   households,
+  files,
+  imageParseSessions,
 } from '../../db/schema/index.js';
-import { eq, and, sql, gt, gte, lte, asc, isNotNull } from 'drizzle-orm';
+import { promises as fs } from 'fs';
+import { randomBytes } from 'crypto';
+import { eq, and, sql, gt, gte, lte, asc, isNotNull, inArray } from 'drizzle-orm';
 import { authMiddleware, requireMember } from '../../middleware/auth.middleware.js';
-import { requireRecipesAccess, requireMealPlanAccess } from '../../middleware/permission.middleware.js';
+import { requireRecipesAccess, requireMealPlanAccess, requireInventoryAccess } from '../../middleware/permission.middleware.js';
+import { createRateLimiter } from '../../middleware/rate-limit.middleware.js';
+
+// Per-user throttle for the URL/image import endpoints. These make the server
+// fetch external URLs (see the SSRF guard in assertPublicUrl); a tight limit
+// stops them being used as a request-amplification / scanning vector. Generous
+// for a human importing recipes by hand.
+const importRateLimiter = createRateLimiter({ max: 20, windowMs: 60_000 });
 import { Errors } from '../../lib/errors.js';
 import { mealTypeSchema } from '../../lib/validators.js';
 import {
@@ -24,15 +36,22 @@ import {
   updateIngredientMatches,
   confirmImportSession,
   cancelImportSession,
-  parseRecipeText,
   parseRecipeTextWithConfidence,
   rematchIngredients,
+  markImportSessionFailed,
 } from './recipe-import.service.js';
 import { parseRecipeFromUrl } from './url-parser.service.js';
 import { processRecipeImage, fetchImageFromUrl } from './recipe-image.service.js';
-import { convertWithDensity, normalizeUnit, type QuantityUnitSizes } from '../../lib/unit-conversions.js';
-import { matchSingleIngredient } from './ingredient-matching.service.js';
-import { emitCookingDeduction } from '../../websocket/events.js';
+import { convertWithDensity, normalizeUnit, getUnitCategory, type QuantityUnitSizes } from '../../lib/unit-conversions.js';
+import { matchSingleIngredient, matchIngredients } from './ingredient-matching.service.js';
+import {
+  emitCookingDeduction,
+  emitRecipeEvent,
+  emitRecipeDeleted,
+  emitMealPlanEvent,
+  emitShoppingListUpdate,
+  emitInventoryEvent,
+} from '../../websocket/events.js';
 
 const createRecipeSchema = z.object({
   title: z.string().min(1).max(255),
@@ -152,6 +171,7 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
 
       // No per-item permissions for recipes - feature-level only
 
+      emitRecipeEvent(request.user!.householdId, { recipeId: recipe.id, action: 'created' });
       return { success: true, data: { recipe } };
     }
   );
@@ -354,6 +374,258 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
     }
   );
 
+  // Turn ingredient names into catalog items.
+  //
+  // The import dialogs used to do this themselves: one quick-create call per
+  // unmatched row, passing the recipe's own wording and unit straight through.
+  // That filled catalogs with entries like "boneless, skinless chicken
+  // breasts" stocked in "cloves", and re-created items the household already
+  // had, because each row was resolved against a catalog snapshot taken before
+  // the previous row created anything.
+  //
+  // Doing it in one server-side pass fixes all three: names are canonicalised,
+  // existing items are reused, and ingredients that reduce to the same item
+  // share it.
+  /**
+   * Read a filled-in recipe template into text the ordinary import can take.
+   *
+   * Writes nothing and creates no sessions: the caller sends what comes back
+   * to /import/start-batch, so a spreadsheet joins the same review, matching
+   * and reconciliation as every other source rather than growing a second
+   * path of its own.
+   */
+  app.post(
+    '/import/spreadsheet',
+    { preHandler: [authMiddleware, requireMember(), importRateLimiter] },
+    async (request) => {
+      const contentType = request.headers['content-type'] || '';
+      if (!contentType.includes('multipart/form-data')) {
+        throw Errors.validation('Expected multipart/form-data');
+      }
+
+      // A workbook is a zip, so a small upload can unpack into a very large
+      // sheet. The row cap inside the parser is the other half of this.
+      const maxBytes = 5 * 1024 * 1024;
+      if (Number(request.headers['content-length'] || 0) > maxBytes) {
+        throw Errors.validation('Spreadsheet size exceeds maximum of 5MB');
+      }
+
+      const uploaded = await request.file();
+      if (!uploaded) throw Errors.validation('No file uploaded');
+
+      const filename = uploaded.filename || '';
+      if (!/\.(xlsx|xls|csv)$/i.test(filename)) {
+        throw Errors.validation('Upload a .xlsx, .xls or .csv file.');
+      }
+
+      const buffer = await uploaded.toBuffer();
+      if (buffer.length > maxBytes) {
+        throw Errors.validation('Spreadsheet size exceeds maximum of 5MB');
+      }
+
+      const { readSpreadsheet, rowsToRecipes, toCanonicalText } = await import(
+        './recipe-spreadsheet.js'
+      );
+
+      let rows: string[][];
+      try {
+        rows = await readSpreadsheet(buffer, filename);
+      } catch {
+        throw Errors.validation('That file could not be read as a spreadsheet.');
+      }
+
+      // A bad template is the user's mistake to correct, not a server fault.
+      let parsed: ReturnType<typeof rowsToRecipes>;
+      try {
+        parsed = rowsToRecipes(rows);
+      } catch (error) {
+        throw Errors.validation(
+          error instanceof Error ? error.message : 'That file could not be read.'
+        );
+      }
+
+      return {
+        success: true,
+        data: {
+          recipes: parsed.recipes.map((recipe) => ({
+            title: recipe.title,
+            rowNumber: recipe.rowNumber,
+            text: toCanonicalText(recipe),
+          })),
+          skipped: parsed.skipped,
+          warnings: parsed.warnings,
+        },
+      };
+    }
+  );
+
+  /**
+   * What creating items from these ingredients would do — without doing it.
+   *
+   * Its sibling below inserts first and reports near-matches afterwards, which
+   * offers the household a decision about a row that already exists. Founding
+   * an inventory from an import is exactly when that ordering matters: the
+   * duplicates it creates are permanent, because nothing later revisits them.
+   *
+   * Writes nothing. The caller resolves whatever it raises — merging variants
+   * by sending one name instead of two — and then posts the settled list to
+   * create-items.
+   */
+  app.post(
+    '/ingredients/plan-items',
+    { preHandler: [authMiddleware, requireInventoryAccess('edit')] },
+    async (request) => {
+      const schema = z.object({
+        ingredients: z.array(z.object({
+          name: z.string().min(1).max(255),
+        })).min(1).max(500),
+      });
+      const { ingredients } = schema.parse(request.body);
+      const householdId = request.user!.householdId;
+
+      const [{ simplifyIngredientNames }, { SUGGESTION_THRESHOLD }, { planIngredientItems }] =
+        await Promise.all([
+          import('../../services/ingredient-name-utils.js'),
+          import('./ingredient-matching.service.js'),
+          import('./ingredient-item-planner.js'),
+        ]);
+
+      const warnings: string[] = [];
+      let canonicalNames: string[];
+      try {
+        canonicalNames = await simplifyIngredientNames(ingredients.map((i) => i.name));
+      } catch {
+        canonicalNames = ingredients.map((i) => i.name);
+        warnings.push(
+          'Ingredient parser unavailable — names are shown exactly as the recipes wrote them, so some may need tidying.'
+        );
+      }
+
+      const existing = await db.query.inventoryItems.findMany({
+        where: eq(inventoryItems.householdId, householdId),
+      });
+
+      const plan = planIngredientItems({
+        incoming: ingredients.map((ing, index) => ({
+          name: ing.name,
+          canonicalName: canonicalNames[index] ?? ing.name,
+        })),
+        existing: existing.map((item) => ({ id: item.id, name: item.name })),
+        suggestionThreshold: SUGGESTION_THRESHOLD,
+      });
+
+      return { success: true, data: { ...plan, warnings } };
+    }
+  );
+
+  app.post(
+    '/ingredients/create-items',
+    { preHandler: [authMiddleware, requireInventoryAccess('edit')] },
+    async (request) => {
+      const schema = z.object({
+        ingredients: z.array(z.object({
+          name: z.string().min(1).max(255),
+          unit: z.string().max(50).optional(),
+        })).min(1).max(100),
+      });
+      const { ingredients } = schema.parse(request.body);
+      const householdId = request.user!.householdId;
+
+      const [{ simplifyIngredientNames, detectCategory }, { normalizeIngredientIdentity, calculateSimilarityWithReason, SUGGESTION_THRESHOLD }] =
+        await Promise.all([
+          import('../../services/ingredient-name-utils.js'),
+          import('./ingredient-matching.service.js'),
+        ]);
+
+      const warnings: string[] = [];
+      // Canonical naming needs CRF. If it's down we still create the items —
+      // refusing the whole action would be worse — but we say the names may
+      // need tidying rather than pretending they're clean.
+      let canonicalNames: string[];
+      try {
+        canonicalNames = await simplifyIngredientNames(ingredients.map((i) => i.name));
+      } catch {
+        canonicalNames = ingredients.map((i) => i.name);
+        warnings.push(
+          'Ingredient parser unavailable — new items were named exactly as the recipe wrote them, so some may need renaming.'
+        );
+      }
+
+      const existing = await db.query.inventoryItems.findMany({
+        where: eq(inventoryItems.householdId, householdId),
+      });
+      // Index by identity so "Ground Beef" and "ground beef" are one item.
+      const byIdentity = new Map(existing.map((item) => [normalizeIngredientIdentity(item.name), item]));
+
+      const results: Array<{
+        originalName: string;
+        itemId: string;
+        itemName: string;
+        action: 'created' | 'linked';
+        similarTo?: { itemId: string; name: string };
+      }> = [];
+
+      for (const [index, ingredient] of ingredients.entries()) {
+        const canonicalName = canonicalNames[index]?.trim() || ingredient.name;
+        const identity = normalizeIngredientIdentity(canonicalName);
+
+        const alreadyThere = byIdentity.get(identity);
+        if (alreadyThere) {
+          results.push({
+            originalName: ingredient.name,
+            itemId: alreadyThere.id,
+            itemName: alreadyThere.name,
+            action: 'linked',
+          });
+          continue;
+        }
+
+        // Near-matches are reported, never substituted: a household may well
+        // stock both "Olive Oil" and "Light Olive Oil", and that call is
+        // theirs to make.
+        let similarTo: { itemId: string; name: string } | undefined;
+        let bestScore = SUGGESTION_THRESHOLD;
+        for (const candidate of byIdentity.values()) {
+          const { score } = calculateSimilarityWithReason(canonicalName, candidate.name);
+          if (score > bestScore) {
+            bestScore = score;
+            similarTo = { itemId: candidate.id, name: candidate.name };
+          }
+        }
+
+        // A recipe measurement is not a stocking unit — nobody keeps butter by
+        // the tablespoon, and a wrong defaultUnit quietly corrupts every later
+        // conversion. Container and count units ("loaf", "can") are plausible
+        // ways to hold something, so those we keep.
+        const unitCategory = ingredient.unit ? getUnitCategory(normalizeUnit(ingredient.unit)) : null;
+        const defaultUnit = unitCategory === 'quantity' ? ingredient.unit : undefined;
+
+        const [created] = await db
+          .insert(inventoryItems)
+          .values({
+            householdId,
+            name: canonicalName,
+            internalId: `HM-${randomBytes(3).toString('hex').toUpperCase()}`,
+            defaultUnit,
+            category: detectCategory(ingredient.name) || detectCategory(canonicalName),
+          })
+          .returning();
+
+        byIdentity.set(identity, created);
+        emitInventoryEvent(householdId, { itemId: created.id, action: 'created' });
+        results.push({
+          originalName: ingredient.name,
+          itemId: created.id,
+          itemName: created.name,
+          action: 'created',
+          similarTo,
+        });
+      }
+
+      return { success: true, data: { results, warnings } };
+    }
+  );
+
   // Link a recipe ingredient to an inventory item
   app.patch<{ Params: { id: string; ingredientId: string } }>(
     '/:id/ingredients/:ingredientId/link',
@@ -374,6 +646,7 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
           )
         );
 
+      emitRecipeEvent(request.user!.householdId, { recipeId: request.params.id, action: 'updated' });
       return { success: true, data: { message: 'Ingredient linked' } };
     }
   );
@@ -456,6 +729,7 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
         }
       }
 
+      emitRecipeEvent(request.user!.householdId, { recipeId: updated.id, action: 'updated' });
       return { success: true, data: { recipe: updated } };
     }
   );
@@ -474,6 +748,7 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
           )
         );
 
+      emitRecipeDeleted(request.user!.householdId, request.params.id);
       return { success: true, data: { message: 'Recipe deleted' } };
     }
   );
@@ -481,7 +756,7 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
   // Upload recipe image (multipart file or URL)
   app.post<{ Params: { id: string } }>(
     '/:id/image',
-    { preHandler: [authMiddleware, requireRecipesAccess('edit')] },
+    { preHandler: [authMiddleware, requireRecipesAccess('edit'), importRateLimiter] },
     async (request) => {
       // Verify recipe exists and belongs to household
       const recipe = await db.query.recipes.findFirst({
@@ -503,7 +778,7 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
         // Handle file upload
         const data = await request.file();
         if (!data) {
-          throw Errors.badRequest('No file uploaded');
+          throw Errors.validation('No file uploaded');
         }
         imageBuffer = await data.toBuffer();
       } else {
@@ -516,7 +791,7 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
         try {
           imageBuffer = await fetchImageFromUrl(imageUrl);
         } catch (error) {
-          throw Errors.badRequest(error instanceof Error ? error.message : 'Failed to fetch image from URL');
+          throw Errors.validation(error instanceof Error ? error.message : 'Failed to fetch image from URL');
         }
       }
 
@@ -525,7 +800,7 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
         const processed = await processRecipeImage(imageBuffer);
 
         // Update the recipe with the processed image
-        const [updated] = await db
+        await db
           .update(recipes)
           .set({
             imageData: processed.data,
@@ -537,6 +812,7 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
           .where(eq(recipes.id, request.params.id))
           .returning();
 
+        emitRecipeEvent(request.user!.householdId, { recipeId: request.params.id, action: 'updated' });
         return {
           success: true,
           data: {
@@ -547,7 +823,82 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
           },
         };
       } catch (error) {
-        throw Errors.badRequest(error instanceof Error ? error.message : 'Failed to process image');
+        throw Errors.validation(error instanceof Error ? error.message : 'Failed to process image');
+      }
+    }
+  );
+
+  // Set a recipe image from an existing Files/Photos item. Recipe images are
+  // self-contained (base64 WebP in the recipe row, see imageData) rather than
+  // references, so we COPY: read the stored file, run it through the same
+  // processRecipeImage pipeline as a fresh upload, and embed the result. This
+  // keeps recipes portable/exportable and unaffected if the source photo is
+  // later deleted.
+  app.post<{ Params: { id: string }; Body: { fileId: string } }>(
+    '/:id/image/from-file',
+    { preHandler: [authMiddleware, requireRecipesAccess('edit')] },
+    async (request) => {
+      const { fileId } = z.object({ fileId: z.string().uuid() }).parse(request.body);
+
+      // Recipe must exist in this household.
+      const recipe = await db.query.recipes.findFirst({
+        where: and(
+          eq(recipes.id, request.params.id),
+          eq(recipes.householdId, request.user!.householdId)
+        ),
+      });
+      if (!recipe) {
+        throw Errors.notFound('Recipe');
+      }
+
+      // File must exist, belong to the same household, and be an image.
+      const file = await db.query.files.findFirst({
+        where: and(
+          eq(files.id, fileId),
+          eq(files.householdId, request.user!.householdId)
+        ),
+      });
+      if (!file) {
+        throw Errors.notFound('File');
+      }
+      if (!file.mimeType.startsWith('image/')) {
+        throw Errors.validation('That file is not an image.');
+      }
+
+      let imageBuffer: Buffer;
+      try {
+        imageBuffer = await fs.readFile(file.storagePath);
+      } catch {
+        throw Errors.validation('The selected file could not be read from storage.');
+      }
+
+      try {
+        const processed = await processRecipeImage(imageBuffer);
+        await db
+          .update(recipes)
+          .set({
+            imageData: processed.data,
+            imageMimeType: processed.mimeType,
+            imageWidth: processed.width,
+            imageHeight: processed.height,
+            // Clear any stale external URL so imageData is the single source.
+            imageUrl: null,
+            updatedAt: new Date(),
+          })
+          .where(eq(recipes.id, request.params.id));
+
+        emitRecipeEvent(request.user!.householdId, { recipeId: request.params.id, action: 'updated' });
+        return {
+          success: true,
+          data: {
+            imageData: processed.data,
+            imageMimeType: processed.mimeType,
+            imageWidth: processed.width,
+            imageHeight: processed.height,
+          },
+        };
+      } catch (error) {
+        throw Errors.validation(error instanceof Error ? error.message : 'Failed to process image');
       }
     }
   );
@@ -578,6 +929,7 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
         throw Errors.notFound('Recipe');
       }
 
+      emitRecipeEvent(request.user!.householdId, { recipeId: request.params.id, action: 'updated' });
       return { success: true, data: { message: 'Recipe image deleted' } };
     }
   );
@@ -693,6 +1045,16 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
         .object({ servingsMultiplier: z.number().positive().default(1) })
         .parse(request.body || {});
 
+      // The recipe must belong to the caller's household
+      const recipe = await db.query.recipes.findFirst({
+        where: and(
+          eq(recipes.id, request.params.id),
+          eq(recipes.householdId, request.user!.householdId)
+        ),
+        columns: { id: true },
+      });
+      if (!recipe) throw Errors.notFound('Recipe');
+
       const [session] = await db
         .insert(activeCookingSessions)
         .values({
@@ -712,15 +1074,23 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
     '/cooking/:sessionId',
     { preHandler: [authMiddleware] },
     async (request) => {
-      const session = await db.query.activeCookingSessions.findFirst({
-        where: eq(activeCookingSessions.id, request.params.sessionId),
-      });
+      // Scope via the session's recipe — sessions carry no householdId
+      const [row] = await db
+        .select({ session: activeCookingSessions })
+        .from(activeCookingSessions)
+        .innerJoin(recipes, eq(activeCookingSessions.recipeId, recipes.id))
+        .where(
+          and(
+            eq(activeCookingSessions.id, request.params.sessionId),
+            eq(recipes.householdId, request.user!.householdId)
+          )
+        );
 
-      if (!session) {
+      if (!row) {
         throw Errors.notFound('Cooking session');
       }
 
-      return { success: true, data: { session } };
+      return { success: true, data: { session: row.session } };
     }
   );
 
@@ -732,6 +1102,9 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
       const finishSchema = z.object({
         sessionId: z.string().uuid().optional(),
         mealPlanId: z.string().uuid().optional(),
+        // Client-side cook mode passes the scale directly; a backend cook
+        // session (sessionId) takes precedence when present.
+        servingsMultiplier: z.number().positive().max(100).optional(),
         deductInventory: z.boolean().default(true),
         adjustments: z.array(z.object({
           ingredientId: z.string().uuid(),
@@ -740,7 +1113,13 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
         })).optional(),
       });
 
-      const { sessionId, mealPlanId, deductInventory, adjustments } = finishSchema.parse(request.body || {});
+      const {
+        sessionId,
+        mealPlanId,
+        deductInventory,
+        adjustments,
+        servingsMultiplier: bodyMultiplier,
+      } = finishSchema.parse(request.body || {});
 
       const deductionWarnings: string[] = [];
       const deductedItems: Array<{ itemName: string; quantity: number; unit?: string }> = [];
@@ -757,8 +1136,9 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
         throw Errors.notFound('Recipe');
       }
 
-      // Get cooking session for servings multiplier
-      let servingsMultiplier = 1;
+      // Serving scale: a backend cook session wins; otherwise the client
+      // passes it directly (cook mode is a client-side session).
+      let servingsMultiplier = bodyMultiplier ?? 1;
       if (sessionId) {
         const session = await db.query.activeCookingSessions.findFirst({
           where: eq(activeCookingSessions.id, sessionId),
@@ -795,7 +1175,7 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
           if (!item) continue;
 
           // Calculate quantity to deduct
-          let quantityToDeduct = adjustment?.actualQuantityUsed
+          const quantityToDeduct = adjustment?.actualQuantityUsed
             ?? (parseFloat(ingredient.quantity || '0') * servingsMultiplier);
 
           if (quantityToDeduct <= 0) continue;
@@ -902,6 +1282,7 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
           })),
           warnings: deductionWarnings.length > 0 ? deductionWarnings : undefined,
         });
+        emitInventoryEvent(request.user!.householdId, { action: 'quantity_changed' });
       }
 
       // Mark meal plan entry as cooked
@@ -915,6 +1296,7 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
               eq(mealPlans.householdId, request.user!.householdId)
             )
           );
+        emitMealPlanEvent(request.user!.householdId, { mealPlanId, action: 'cooked' });
       }
 
       return {
@@ -942,7 +1324,7 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
         import('../image-parse/ai-providers/index.js'),
       ]);
 
-      const llm = getLLMProvider();
+      const llm = await getLLMProvider();
       const [crfAvailable, imageStatus] = await Promise.all([
         isCRFParserAvailable(),
         getAllProvidersStatus(),
@@ -967,7 +1349,7 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
   // Preview URL parsing without creating session
   app.post(
     '/import/parse-url',
-    { preHandler: [authMiddleware, requireMember()] },
+    { preHandler: [authMiddleware, requireMember(), importRateLimiter] },
     async (request) => {
       const schema = z.object({
         url: z.string().url(),
@@ -987,7 +1369,7 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
           },
         };
       } catch (error) {
-        throw Errors.badRequest(error instanceof Error ? error.message : 'Failed to parse URL');
+        throw Errors.validation(error instanceof Error ? error.message : 'Failed to parse URL');
       }
     }
   );
@@ -1010,17 +1392,24 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
       // ingredients before sending back to the client. If CRF is down, we
       // surface a warning rather than silently regex-parsing.
       let parseMethod: 'text' | 'crf' = 'text';
+      let confidence = result.confidence;
       const warnings = [...result.warnings];
       if (result.recipe.ingredients && result.recipe.ingredients.length > 0) {
-        const { parseIngredientLinesViaCRF, INGREDIENT_PARSER_UNAVAILABLE_WARNING } =
+        const { parseIngredientLinesViaCRF, INGREDIENT_PARSER_UNAVAILABLE_WARNING, confidenceFromCrfParse } =
           await import('./recipe-import.service.js');
         const rawLines = result.recipe.ingredients.map((i) => i.name);
-        const outcome = await parseIngredientLinesViaCRF(rawLines);
+        // Pass the originals so group headings survive the rebuild.
+        const outcome = await parseIngredientLinesViaCRF(rawLines, result.recipe.ingredients);
         result.recipe.ingredients = outcome.ingredients;
         if (outcome.degraded) {
           warnings.push(INGREDIENT_PARSER_UNAVAILABLE_WARNING);
         } else {
           parseMethod = 'crf';
+          // This is the number behind the badge on the review screen — the one
+          // the user reads while deciding whether to trust the parse. Reporting
+          // the structural score here while the session reported the CRF-derived
+          // one meant the fix never reached the screen it was for.
+          confidence = Math.max(confidence, confidenceFromCrfParse(result.recipe, outcome.confidence));
         }
       }
 
@@ -1029,7 +1418,7 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
         data: {
           parsedRecipe: result.recipe,
           parseMethod,
-          confidence: result.confidence,
+          confidence,
           warnings,
         },
       };
@@ -1037,45 +1426,122 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
   );
 
   // Start import session
+  /**
+   * The photograph a recipe was read from.
+   *
+   * Same shape as the receipt-scan image route: household-scoped lookup,
+   * stored mime type, and a 404 rather than a stack trace when the file has
+   * gone. Recipes are rendered from `imageUrl`, which points here, so this is
+   * what makes a handwritten card visible on its own recipe.
+   */
+  app.get<{ Params: { id: string; index: string } }>(
+    '/:id/photo/:index',
+    { preHandler: [authMiddleware, requireMember()] },
+    async (request, reply) => {
+      const recipe = await db.query.recipes.findFirst({
+        where: and(
+          eq(recipes.id, request.params.id),
+          eq(recipes.householdId, request.user!.householdId)
+        ),
+      });
+      if (!recipe) throw Errors.notFound('Recipe', request.params.id);
+
+      const index = Number.parseInt(request.params.index, 10);
+      const photo = Number.isInteger(index) ? recipe.photoPaths?.[index] : undefined;
+      if (!photo) throw Errors.notFound('Recipe photo', request.params.id);
+
+      try {
+        const buffer = await fs.readFile(photo.path);
+        return reply
+          .header('Content-Type', photo.mimeType || 'image/jpeg')
+          .header('Cache-Control', 'private, max-age=3600')
+          .send(buffer);
+      } catch {
+        throw Errors.notFound('Recipe photo', request.params.id);
+      }
+    }
+  );
+
   app.post(
     '/import/start',
-    { preHandler: [authMiddleware, requireMember()] },
+    // Does everything /import/parse-url does and more — an outbound fetch,
+    // CRF, possibly an LLM call. It was the preview route that carried the
+    // limiter while the endpoint doing the real work had none.
+    { preHandler: [authMiddleware, requireMember(), importRateLimiter] },
     async (request) => {
       const schema = z.object({
         sourceType: z.enum(['url', 'image', 'pdf', 'text']),
         sourceData: z.string(), // URL or base64 encoded content or text
         rawText: z.string().optional(), // For pre-extracted text (legacy)
+        /**
+         * Scans this text was read from, so the recipe can keep their
+         * photographs. Capped because a recipe spans a page or two, not ten.
+         */
+        imageSessionIds: z.array(z.string().uuid()).max(10).optional(),
       });
 
-      const { sourceType, sourceData, rawText } = schema.parse(request.body);
+      const { sourceType, sourceData, rawText, imageSessionIds } = schema.parse(request.body);
+
+      // Ids supplied by the caller, crossing a module boundary. Anything not
+      // belonging to this household is dropped here rather than trusted as far
+      // as the copy — the same shape as the defaultAreaId leak.
+      let ownedImageSessionIds: string[] = [];
+      if (imageSessionIds?.length) {
+        const owned = await db
+          .select({ id: imageParseSessions.id })
+          .from(imageParseSessions)
+          .where(
+            and(
+              eq(imageParseSessions.householdId, request.user!.householdId),
+              inArray(imageParseSessions.id, imageSessionIds)
+            )
+          );
+        const ownedIds = new Set(owned.map((row) => row.id));
+        ownedImageSessionIds = imageSessionIds.filter((id) => ownedIds.has(id));
+      }
 
       const sessionId = await createImportSession(
         request.user!.householdId,
         request.user!.id,
         sourceType,
-        sourceData
+        sourceData,
+        ownedImageSessionIds
       );
 
-      // Process based on source type
-      if (sourceType === 'url') {
-        await processUrlImportSession(sessionId, sourceData, request.user!.householdId);
-      } else if (sourceType === 'pdf') {
-        // Extract text from PDF, then parse as text
-        try {
-          const { extractTextFromPDF } = await import('../../services/pdf-extraction.js');
-          const pdfBuffer = Buffer.from(sourceData, 'base64');
-          const extractedText = await extractTextFromPDF(pdfBuffer);
-          await processImportSession(sessionId, extractedText, request.user!.householdId, 'pdf');
-        } catch (err) {
-          // If PDF extraction fails, try raw text if provided
-          if (rawText) {
-            await processImportSession(sessionId, rawText, request.user!.householdId, 'text');
-          } else {
-            throw Errors.validation('Failed to extract text from PDF');
+      // Parsing failures are ordinary — a page that isn't a recipe, a scanned
+      // PDF with no text layer. Record the reason on the session and report it
+      // as a validation error, rather than throwing and leaving the row stuck
+      // in 'parsing' behind a generic "Internal server error".
+      try {
+        if (sourceType === 'url') {
+          await processUrlImportSession(sessionId, sourceData, request.user!.householdId);
+        } else if (sourceType === 'pdf') {
+          // Extract text from PDF, then parse as text
+          try {
+            const { extractTextFromPDF } = await import('../../services/pdf-extraction.js');
+            const pdfBuffer = Buffer.from(sourceData, 'base64');
+            const extractedText = await extractTextFromPDF(pdfBuffer);
+            await processImportSession(sessionId, extractedText, request.user!.householdId, 'pdf');
+          } catch (err) {
+            // If PDF extraction fails, try raw text if provided
+            if (rawText) {
+              await processImportSession(sessionId, rawText, request.user!.householdId, 'text');
+            } else {
+              throw Errors.validation(
+                "Couldn't read any text from that PDF. If it's a scan, try the Scan Image tab instead."
+              );
+            }
           }
+        } else if (rawText || sourceType === 'text') {
+          await processImportSession(sessionId, rawText || sourceData, request.user!.householdId, 'text');
+        } else {
+          throw Errors.validation('No recipe content was provided for this source type.');
         }
-      } else if (rawText || sourceType === 'text') {
-        await processImportSession(sessionId, rawText || sourceData, request.user!.householdId, 'text');
+      } catch (error) {
+        await markImportSessionFailed(sessionId, error);
+        throw Errors.validation(
+          error instanceof Error ? error.message : 'Could not read this recipe'
+        );
       }
 
       return { success: true, data: { sessionId } };
@@ -1106,6 +1572,13 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
           parsedName: z.string(),
           matchedItemId: z.string().uuid().optional(),
           matchedItemName: z.string().optional(),
+          // The client has always sent this; the schema silently stripped it,
+          // so every unit the user corrected during review was discarded.
+          modifiedUnit: z.string().max(50).optional(),
+          // Marks a row the user actually acted on, as opposed to one the
+          // review screen echoed back untouched. Only confirmed rows teach
+          // the household an alias.
+          confirmed: z.boolean().optional(),
         })),
       });
 
@@ -1132,11 +1605,17 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
       const rawText = session.sourceData;
       if (!rawText) throw Errors.validation('No source text available for re-parsing');
 
-      const { parseRecipeWithLLM, llmResultToImportFormat } = await import('../../services/llm-recipe-parser.js');
-      const llmResult = await parseRecipeWithLLM(rawText);
-      if (!llmResult) throw Errors.validation('LLM parsing failed — no provider available or text could not be parsed');
+      const { parseRecipeWithLLM, llmResultToImportFormat, LLM_PARSE_WARNING } = await import('../../services/llm-recipe-parser.js');
+      const outcome = await parseRecipeWithLLM(rawText);
+      if (!outcome.ok) {
+        throw Errors.validation(
+          outcome.reason === 'provider_error'
+            ? outcome.userMessage
+            : 'LLM parsing failed — no provider available or text could not be parsed'
+        );
+      }
 
-      const converted = llmResultToImportFormat(llmResult);
+      const converted = llmResultToImportFormat(outcome.recipe);
       const parsedRecipe = converted as any;
 
       // Re-match ingredients
@@ -1149,8 +1628,8 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
           parsedRecipe,
           ingredientMatches,
           parseMethod: 'llm',
-          parseConfidence: '0.85',
-          parseWarnings: [],
+          parseConfidence: '0.75',
+          parseWarnings: [LLM_PARSE_WARNING],
         })
         .where(eq(recipeImportSessions.id, request.params.sessionId));
 
@@ -1160,7 +1639,8 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
           parsedRecipe,
           ingredientMatches,
           parseMethod: 'llm',
-          confidence: 0.85,
+          confidence: 0.75,
+          warnings: [LLM_PARSE_WARNING],
         },
       };
     }
@@ -1196,6 +1676,7 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
         overrides
       );
 
+      emitRecipeEvent(request.user!.householdId, { recipeId, action: 'created' });
       return { success: true, data: { recipeId } };
     }
   );
@@ -1233,38 +1714,83 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
   // Start batch import — parse multiple recipes at once
   app.post(
     '/import/start-batch',
-    { preHandler: [authMiddleware, requireMember()] },
+    { preHandler: [authMiddleware, requireMember(), importRateLimiter] },
     async (request) => {
       const schema = z.object({
+        // Each entry can mean an outbound fetch plus a CRF call, all handled
+        // inside this one request. Uncapped, a long paste of URLs held the
+        // connection open until it timed out.
         entries: z.array(z.object({
           sourceType: z.enum(['url', 'text']),
           sourceData: z.string(),
           rawText: z.string().optional(),
-        })),
+          /** Scans this entry was read from, so its recipe keeps them. */
+          imageSessionIds: z.array(z.string().uuid()).max(10).optional(),
+        })).min(1).max(25),
       });
 
       const { entries } = schema.parse(request.body);
 
-      const sessionIds: string[] = [];
-
-      for (const entry of entries) {
-        const sessionId = await createImportSession(
-          request.user!.householdId,
-          request.user!.id,
-          entry.sourceType,
-          entry.sourceData
-        );
-
-        if (entry.sourceType === 'url') {
-          await processUrlImportSession(sessionId, entry.sourceData, request.user!.householdId);
-        } else {
-          await processImportSession(sessionId, entry.rawText || entry.sourceData, request.user!.householdId, 'text');
-        }
-
-        sessionIds.push(sessionId);
+      // Caller-supplied ids crossing a module boundary, so they are checked
+      // against the household once for the whole batch rather than trusted.
+      const claimed = [...new Set(entries.flatMap((entry) => entry.imageSessionIds ?? []))];
+      let ownedScanIds = new Set<string>();
+      if (claimed.length > 0) {
+        const owned = await db
+          .select({ id: imageParseSessions.id })
+          .from(imageParseSessions)
+          .where(
+            and(
+              eq(imageParseSessions.householdId, request.user!.householdId),
+              inArray(imageParseSessions.id, claimed)
+            )
+          );
+        ownedScanIds = new Set(owned.map((row) => row.id));
       }
 
-      return { success: true, data: { sessionIds } };
+      // One bad URL in a paste of forty used to throw out of the loop, losing
+      // both the entries after it and any record of which ones had worked.
+      const results: Array<{
+        sessionId: string | null;
+        status: 'pending_review' | 'failed';
+        error?: string;
+      }> = [];
+
+      for (const entry of entries) {
+        let sessionId: string | null = null;
+        try {
+          sessionId = await createImportSession(
+            request.user!.householdId,
+            request.user!.id,
+            entry.sourceType,
+            entry.sourceData,
+            (entry.imageSessionIds ?? []).filter((id) => ownedScanIds.has(id))
+          );
+
+          if (entry.sourceType === 'url') {
+            await processUrlImportSession(sessionId, entry.sourceData, request.user!.householdId);
+          } else {
+            await processImportSession(sessionId, entry.rawText || entry.sourceData, request.user!.householdId, 'text');
+          }
+          results.push({ sessionId, status: 'pending_review' });
+        } catch (error) {
+          if (sessionId) await markImportSessionFailed(sessionId, error);
+          results.push({
+            sessionId,
+            status: 'failed',
+            error: error instanceof Error ? error.message : 'Could not read this recipe',
+          });
+        }
+      }
+
+      return {
+        success: true,
+        data: {
+          results,
+          // Kept for callers that only care about the ones that worked.
+          sessionIds: results.filter(r => r.status === 'pending_review').map(r => r.sessionId!),
+        },
+      };
     }
   );
 
@@ -1280,12 +1806,19 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
       const { sessionIds } = schema.parse(request.body);
 
       const results: Record<string, unknown> = {};
+      const failed: Array<{ sessionId: string; error: string }> = [];
       for (const sessionId of sessionIds) {
-        const matches = await rematchIngredients(sessionId, request.user!.householdId);
-        results[sessionId] = matches;
+        try {
+          results[sessionId] = await rematchIngredients(sessionId, request.user!.householdId);
+        } catch (error) {
+          failed.push({
+            sessionId,
+            error: error instanceof Error ? error.message : 'Could not re-match this recipe',
+          });
+        }
       }
 
-      return { success: true, data: { results } };
+      return { success: true, data: { results, failed } };
     }
   );
 
@@ -1316,25 +1849,49 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
 
       const { sessions } = schema.parse(request.body);
 
-      const recipeIds: string[] = [];
+      // Saving forty recipes should not be all-or-nothing, and it certainly
+      // should not be some-and-nothing: this used to throw on the first
+      // unusable session having already committed the ones before it, so the
+      // user got a flat error with no way to tell what had been saved.
+      const results: Array<{
+        sessionId: string;
+        status: 'confirmed' | 'failed';
+        recipeId?: string;
+        error?: string;
+      }> = [];
+
       for (const { sessionId, overrides } of sessions) {
-        const recipeId = await confirmImportSession(
-          sessionId,
-          request.user!.householdId,
-          request.user!.id,
-          overrides
-        );
-        recipeIds.push(recipeId);
+        try {
+          const recipeId = await confirmImportSession(
+            sessionId,
+            request.user!.householdId,
+            request.user!.id,
+            overrides
+          );
+          results.push({ sessionId, status: 'confirmed', recipeId });
+        } catch (error) {
+          results.push({
+            sessionId,
+            status: 'failed',
+            error: error instanceof Error ? error.message : 'Could not save this recipe',
+          });
+        }
       }
 
-      return { success: true, data: { recipeIds } };
+      const recipeIds = results
+        .filter(r => r.status === 'confirmed')
+        .map(r => r.recipeId!);
+      for (const recipeId of recipeIds) {
+        emitRecipeEvent(request.user!.householdId, { recipeId, action: 'created' });
+      }
+      return { success: true, data: { results, recipeIds } };
     }
   );
 
   // Parse ingredient lines with CRF
   app.post(
     '/ingredients/parse',
-    { preHandler: [authMiddleware] },
+    { preHandler: [authMiddleware, requireMember()] },
     async (request) => {
       const schema = z.object({
         lines: z.array(z.string()),
@@ -1362,7 +1919,7 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
   // Match a single ingredient name
   app.post(
     '/ingredients/match',
-    { preHandler: [authMiddleware] },
+    { preHandler: [authMiddleware, requireMember()] },
     async (request) => {
       const schema = z.object({
         name: z.string().min(1),
@@ -1570,6 +2127,10 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
         }
       }
 
+      if (addedItems.length > 0 || mergedCount > 0) {
+        emitShoppingListUpdate(request.user!.householdId);
+      }
+
       return {
         success: true,
         data: {
@@ -1695,7 +2256,7 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
       });
 
       if (existing) {
-        throw Errors.badRequest('This recipe is already planned for this meal');
+        throw Errors.validation('This recipe is already planned for this meal');
       }
 
       const [plan] = await db
@@ -1709,6 +2270,7 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
         })
         .returning();
 
+      emitMealPlanEvent(request.user!.householdId, { mealPlanId: plan.id, action: 'created' });
       return { success: true, data: { mealPlan: plan } };
     }
   );
@@ -1741,6 +2303,7 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
         throw Errors.notFound('Meal plan not found');
       }
 
+      emitMealPlanEvent(request.user!.householdId, { mealPlanId: updated.id, action: 'updated' });
       return { success: true, data: { mealPlan: updated } };
     }
   );
@@ -1758,6 +2321,7 @@ export async function recipesRoutes(app: FastifyInstance): Promise<void> {
           )
         );
 
+      emitMealPlanEvent(request.user!.householdId, { mealPlanId: request.params.id, action: 'deleted' });
       return { success: true, data: { message: 'Meal plan removed' } };
     }
   );
@@ -1849,7 +2413,7 @@ async function generateShoppingListFromMealPlans(
 
   // Subtract current inventory if requested
   if (checkInventory) {
-    for (const [key, item] of aggregated.entries()) {
+    for (const [, item] of aggregated.entries()) {
       if (item.inventoryItemId) {
         // Get current stock + item metadata in one round-trip; we need the
         // item's density and sizes to convert stock entries to the recipe

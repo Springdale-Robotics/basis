@@ -1,7 +1,7 @@
 import { Job } from 'bullmq';
 import { db } from '../config/database.js';
-import { sessions, notifications, auditLogs, files, leftovers } from '../db/schema/index.js';
-import { lt, and, isNotNull } from 'drizzle-orm';
+import { sessions, notifications, auditLog, leftovers, receiptScans, recipeImportSessions } from '../db/schema/index.js';
+import { lt, and, isNotNull, inArray, eq } from 'drizzle-orm';
 import { redis } from '../config/redis.js';
 import { logger } from '../lib/logger.js';
 import { config } from '../config/index.js';
@@ -31,6 +31,19 @@ export async function processCleanupJob(job: Job<CleanupJobData>): Promise<void>
       case 'old_leftovers':
         await cleanupOldLeftovers();
         break;
+      case 'old_receipt_scans':
+        await cleanupOldReceiptScans();
+        break;
+      case 'old_import_sessions':
+        await cleanupOldImportSessions();
+        break;
+      case 'abandoned_image_scans': {
+        const { cleanupAbandonedImageScans } = await import(
+          '../modules/image-parse/image-parse.service.js'
+        );
+        await cleanupAbandonedImageScans();
+        break;
+      }
     }
 
     log.info('Cleanup job completed');
@@ -43,18 +56,13 @@ export async function processCleanupJob(job: Job<CleanupJobData>): Promise<void>
 async function cleanupExpiredSessions(): Promise<void> {
   const now = new Date();
 
-  // Delete expired sessions from database
+  // Delete expired sessions from database. Sessions are validated directly
+  // against this table on each request (no Redis session cache exists), so
+  // removing the rows is sufficient.
   const result = await db
     .delete(sessions)
     .where(lt(sessions.expiresAt, now))
-    .returning({ id: sessions.id, token: sessions.token });
-
-  // Also clean up Redis session cache
-  const pipeline = redis.pipeline();
-  for (const session of result) {
-    pipeline.del(`session:${session.token}`);
-  }
-  await pipeline.exec();
+    .returning({ id: sessions.id });
 
   logger.info({ count: result.length }, 'Cleaned up expired sessions');
 }
@@ -96,9 +104,9 @@ async function cleanupOldAuditLogs(): Promise<void> {
   cutoff.setFullYear(cutoff.getFullYear() - 1);
 
   const result = await db
-    .delete(auditLogs)
-    .where(lt(auditLogs.createdAt, cutoff))
-    .returning({ id: auditLogs.id });
+    .delete(auditLog)
+    .where(lt(auditLog.createdAt, cutoff))
+    .returning({ id: auditLog.id });
 
   logger.info({ count: result.length }, 'Cleaned up old audit logs');
 }
@@ -121,6 +129,70 @@ async function cleanupOldLeftovers(): Promise<void> {
   logger.info({ count: result.length }, 'Cleaned up old finished leftovers');
 }
 
+/**
+ * Receipt scans age on two clocks. A confirmed scan's image is dead weight
+ * after a week, but the record and its OCR text are cheap history worth
+ * keeping. An abandoned review is swept whole after 30 days — unlike
+ * image-parse sessions there is no hard expiry, because coming back to a
+ * half-reviewed receipt is the normal case.
+ */
+async function cleanupOldReceiptScans(): Promise<void> {
+  const now = Date.now();
+  const imageCutoff = new Date(now - config.RECEIPT_IMAGE_RETENTION_DAYS * 24 * 60 * 60 * 1000);
+  const scanCutoff = new Date(now - config.RECEIPT_SCAN_RETENTION_DAYS * 24 * 60 * 60 * 1000);
+
+  // Abandoned reviews (and failed parses) go away entirely.
+  const stale = await db
+    .delete(receiptScans)
+    .where(
+      and(
+        inArray(receiptScans.status, ['review', 'processing', 'failed']),
+        lt(receiptScans.updatedAt, scanCutoff)
+      )
+    )
+    .returning({ id: receiptScans.id, imagePath: receiptScans.imagePath });
+
+  for (const scan of stale) {
+    if (!scan.imagePath) continue;
+    try {
+      await fs.unlink(scan.imagePath);
+    } catch {
+      // Already gone; nothing to do.
+    }
+  }
+
+  // Confirmed scans keep their record, lose their image.
+  const confirmed = await db
+    .select({ id: receiptScans.id, imagePath: receiptScans.imagePath })
+    .from(receiptScans)
+    .where(
+      and(
+        eq(receiptScans.status, 'confirmed'),
+        lt(receiptScans.confirmedAt, imageCutoff),
+        isNotNull(receiptScans.imagePath)
+      )
+    );
+
+  for (const scan of confirmed) {
+    await db
+      .update(receiptScans)
+      .set({ imagePath: null })
+      .where(eq(receiptScans.id, scan.id));
+    if (scan.imagePath) {
+      try {
+        await fs.unlink(scan.imagePath);
+      } catch {
+        // Already gone.
+      }
+    }
+  }
+
+  logger.info(
+    { deletedScans: stale.length, imagesPruned: confirmed.length },
+    'Cleaned up old receipt scans'
+  );
+}
+
 async function cleanupOrphanedFiles(householdId?: string): Promise<void> {
   // Find files that exist on disk but not in database, or vice versa
   // This is a safety check that should be run periodically
@@ -132,7 +204,6 @@ async function cleanupOrphanedFiles(householdId?: string): Promise<void> {
     columns: { id: true, storagePath: true },
   });
 
-  const dbPaths = new Set(dbFiles.map((f) => f.storagePath));
   let orphanedCount = 0;
 
   // Check each file's existence
@@ -175,4 +246,46 @@ export async function cleanupHouseholdCache(householdId: string): Promise<void> 
   }
 
   logger.info({ householdId, keysRemoved: allKeys.length }, 'Household cache cleaned up');
+}
+
+/**
+ * Sweep recipe import sessions that are done with.
+ *
+ * Every session carries its own source in `source_data` — for a PDF import,
+ * the whole file as base64 — and nothing ever deleted them, so a household
+ * that imported forty recipes kept forty copies of the source indefinitely.
+ * Receipt scans already had this; recipe imports were simply missed.
+ *
+ * Confirmed and cancelled sessions are finished business and go after a short
+ * grace period. Sessions that expired without being confirmed (including
+ * failed ones) go once they are well past their expiry, so a user who comes
+ * back to a stale tab still gets "this import expired" rather than "not
+ * found".
+ */
+async function cleanupOldImportSessions(): Promise<void> {
+  const settledCutoff = new Date();
+  settledCutoff.setDate(settledCutoff.getDate() - 1);
+
+  const abandonedCutoff = new Date();
+  abandonedCutoff.setDate(abandonedCutoff.getDate() - 7);
+
+  const settled = await db
+    .delete(recipeImportSessions)
+    .where(
+      and(
+        inArray(recipeImportSessions.status, ['confirmed', 'cancelled']),
+        lt(recipeImportSessions.createdAt, settledCutoff)
+      )
+    )
+    .returning({ id: recipeImportSessions.id });
+
+  const abandoned = await db
+    .delete(recipeImportSessions)
+    .where(lt(recipeImportSessions.expiresAt, abandonedCutoff))
+    .returning({ id: recipeImportSessions.id });
+
+  logger.info(
+    { settled: settled.length, abandoned: abandoned.length },
+    'Cleaned up old recipe import sessions'
+  );
 }

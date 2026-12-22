@@ -67,7 +67,7 @@ export interface ParsedIngredient {
   notes?: string;
 }
 
-export type MatchReason = 'exact' | 'synonym' | 'contains' | 'fuzzy';
+export type MatchReason = 'exact' | 'synonym' | 'contains' | 'fuzzy' | 'related';
 
 export interface IngredientMatch {
   parsedName: string;
@@ -173,7 +173,7 @@ export interface ImportSession {
   sourceData: string;
   parsedRecipe: ParsedRecipe | null;
   ingredientMatches: IngredientMatch[];
-  status: 'parsing' | 'pending_review' | 'confirmed' | 'cancelled';
+  status: 'parsing' | 'pending_review' | 'confirmed' | 'cancelled' | 'failed';
   parseMethod?: ParseMethod;
   parseConfidence?: string;
   parseWarnings?: string[];
@@ -220,6 +220,8 @@ export interface GenerateShoppingListResponse {
 export interface FinishCookingRequest {
   sessionId?: string;
   mealPlanId?: string;
+  /** Serving scale for deduction when not using a backend cook session. */
+  servingsMultiplier?: number;
   deductInventory?: boolean;
   adjustments?: Array<{
     ingredientId: string;
@@ -318,14 +320,28 @@ export const recipesApi = {
   parseText: (text: string) =>
     apiPost<ParseTextResponse>('/recipes/import/parse-text', { text }),
 
-  startImport: (data: { sourceType: 'url' | 'image' | 'pdf' | 'text'; sourceData: string; rawText?: string }) =>
+  startImport: (data: { sourceType: 'url' | 'image' | 'pdf' | 'text'; sourceData: string; rawText?: string; imageSessionIds?: string[] }) =>
     apiPost<{ sessionId: string }>('/recipes/import/start', data),
 
   getImportSession: (sessionId: string) =>
     apiGet<{ session: ImportSession }>(`/recipes/import/${sessionId}`),
 
-  updateImportMatches: (sessionId: string, updates: Array<{ parsedName: string; matchedItemId?: string; matchedItemName?: string; modifiedUnit?: string }>) =>
-    apiPost<{ message: string }>(`/recipes/import/${sessionId}/match`, { updates }),
+  updateImportMatches: (
+    sessionId: string,
+    updates: Array<{
+      parsedName: string;
+      matchedItemId?: string;
+      matchedItemName?: string;
+      modifiedUnit?: string;
+      /**
+       * Set when the user actively chose this item. The review screen posts
+       * every row on save, so without this the backend can't tell a deliberate
+       * pick from a suggestion the user scrolled past — and only deliberate
+       * picks should teach the household an alias.
+       */
+      confirmed?: boolean;
+    }>
+  ) => apiPost<{ message: string }>(`/recipes/import/${sessionId}/match`, { updates }),
 
   confirmImport: (sessionId: string, overrides?: { title?: string; description?: string; prepTimeMinutes?: number; cookTimeMinutes?: number; servings?: number; imageUrl?: string; ingredients?: Array<{ name: string; quantity?: number; unit?: string; notes?: string }>; instructions?: string[] }) =>
     apiPost<{ recipeId: string }>(`/recipes/import/${sessionId}/confirm`, overrides),
@@ -340,14 +356,28 @@ export const recipesApi = {
     apiPost<{ parsedRecipe: ParsedRecipe; ingredientMatches: IngredientMatch[]; parseMethod: string; confidence: number }>(`/recipes/import/${sessionId}/reparse-llm`, {}),
 
   // Batch import
-  startBatchImport: (entries: Array<{ sourceType: 'url' | 'text'; sourceData: string; rawText?: string }>) =>
-    apiPost<{ sessionIds: string[] }>('/recipes/import/start-batch', { entries }),
+  /**
+   * Batch endpoints report per-entry outcomes and never abort the run: one
+   * unreadable URL in a paste of forty used to lose every entry after it,
+   * along with any record of which ones had worked.
+   */
+  startBatchImport: (entries: Array<{ sourceType: 'url' | 'text'; sourceData: string; rawText?: string; imageSessionIds?: string[] }>) =>
+    apiPost<{
+      results: Array<{ sessionId: string | null; status: 'pending_review' | 'failed'; error?: string }>;
+      sessionIds: string[];
+    }>('/recipes/import/start-batch', { entries }),
 
   confirmBatchImport: (sessions: Array<{ sessionId: string; overrides?: Record<string, unknown> }>) =>
-    apiPost<{ recipeIds: string[] }>('/recipes/import/confirm-batch', { sessions }),
+    apiPost<{
+      results: Array<{ sessionId: string; status: 'confirmed' | 'failed'; recipeId?: string; error?: string }>;
+      recipeIds: string[];
+    }>('/recipes/import/confirm-batch', { sessions }),
 
   rematchBatchIngredients: (sessionIds: string[]) =>
-    apiPost<{ results: Record<string, IngredientMatch[]> }>('/recipes/import/rematch-batch', { sessionIds }),
+    apiPost<{
+      results: Record<string, IngredientMatch[]>;
+      failed: Array<{ sessionId: string; error: string }>;
+    }>('/recipes/import/rematch-batch', { sessionIds }),
 
   parseIngredientLines: (lines: string[]) =>
     apiPost<{ ingredients: Array<{ name: string; quantity?: number; unit?: string; notes?: string }>; parser: string }>('/recipes/ingredients/parse', { lines }),
@@ -360,6 +390,62 @@ export const recipesApi = {
     apiGet<{ availability: Record<string, { total: number; have: number }> }>('/recipes/availability'),
 
   // Item name suggestions for unmatched ingredients
+  /**
+   * Turn ingredient names into catalog items in one server-side pass: names
+   * are canonicalised, existing items reused, and ingredients that reduce to
+   * the same item share it. Doing this per-row on the client re-created items
+   * the household already had.
+   */
+  /**
+   * Read a filled-in recipe template into text the ordinary import can take.
+   *
+   * Creates nothing: the recipes come back as text and go through
+   * startBatchImport like any other source, so a spreadsheet gets the same
+   * review, matching and reconciliation rather than a path of its own.
+   */
+  importSpreadsheet: (file: File) =>
+    apiUpload<{
+      recipes: Array<{ title: string; rowNumber: number; text: string }>;
+      skipped: Array<{ rowNumber: number; reason: string }>;
+      warnings: string[];
+    }>('/recipes/import/spreadsheet', file),
+
+  /**
+   * What creating items from these ingredients would do — without doing it.
+   *
+   * Writes nothing, so it can be asked before the household has decided
+   * anything. Names that resemble each other come back grouped, because
+   * "salt" on one card and "table salt" on another would otherwise become two
+   * items and stay that way.
+   */
+  planItemsForIngredients: (ingredients: Array<{ name: string }>) =>
+    apiPost<{
+      items: Array<{
+        originalNames: string[];
+        canonicalName: string;
+        action: 'link' | 'create';
+        existingItemId?: string;
+        existingItemName?: string;
+        similarPlanned: Array<{ canonicalName: string; score: number; reason: string }>;
+        similarExisting: Array<{ itemId: string; name: string; score: number; reason: string }>;
+      }>;
+      clusters: Array<{ canonicalNames: string[]; topScore: number }>;
+      needingReview: number;
+      warnings: string[];
+    }>('/recipes/ingredients/plan-items', { ingredients }),
+
+  createItemsForIngredients: (ingredients: Array<{ name: string; unit?: string }>) =>
+    apiPost<{
+      results: Array<{
+        originalName: string;
+        itemId: string;
+        itemName: string;
+        action: 'created' | 'linked';
+        similarTo?: { itemId: string; name: string };
+      }>;
+      warnings: string[];
+    }>('/recipes/ingredients/create-items', { ingredients }),
+
   suggestItems: (ingredientNames: string[]) =>
     apiPost<{ suggestions: Array<{
       originalName: string;
@@ -374,6 +460,10 @@ export const recipesApi = {
 
   uploadImageFromUrl: (recipeId: string, imageUrl: string) =>
     apiPost<RecipeImageResponse>(`/recipes/${recipeId}/image`, { imageUrl }),
+
+  // Copy an existing Files/Photos image into the recipe (processed + embedded).
+  uploadImageFromFile: (recipeId: string, fileId: string) =>
+    apiPost<RecipeImageResponse>(`/recipes/${recipeId}/image/from-file`, { fileId }),
 
   deleteImage: (recipeId: string) =>
     apiDelete<{ message: string }>(`/recipes/${recipeId}/image`),

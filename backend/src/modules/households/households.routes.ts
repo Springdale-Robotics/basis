@@ -3,10 +3,11 @@ import { z } from 'zod';
 import { db } from '../../config/database.js';
 import { households, users, memberInvites } from '../../db/schema/index.js';
 import { eq, and } from 'drizzle-orm';
-import { authMiddleware, requireAdmin, requireMember } from '../../middleware/auth.middleware.js';
+import { authMiddleware, requireAdmin } from '../../middleware/auth.middleware.js';
 import { Errors } from '../../lib/errors.js';
 import { randomBytes } from 'crypto';
 import { userRoleSchema } from '../../lib/validators.js';
+import { emitHouseholdUpdated } from '../../websocket/events.js';
 
 const updateHouseholdSchema = z.object({
   name: z.string().min(1).max(255).optional(),
@@ -18,6 +19,21 @@ const inviteMemberSchema = z.object({
   role: userRoleSchema.default('member'),
   method: z.enum(['email', 'code']).default('code'),
 });
+
+// Shape a stored invite row into the API response the frontend expects,
+// computing the relative invite link from the code.
+function toInviteResponse(invite: typeof memberInvites.$inferSelect) {
+  return {
+    id: invite.id,
+    inviteCode: invite.inviteCode,
+    inviteLink: `/join/${invite.inviteCode}`,
+    email: invite.email,
+    role: invite.role,
+    status: invite.status,
+    expiresAt: invite.expiresAt,
+    createdAt: invite.createdAt,
+  };
+}
 
 export async function householdsRoutes(app: FastifyInstance): Promise<void> {
   // Get current household
@@ -53,6 +69,7 @@ export async function householdsRoutes(app: FastifyInstance): Promise<void> {
         .where(eq(households.id, request.user!.householdId))
         .returning();
 
+      emitHouseholdUpdated(request.user!.householdId);
       return { success: true, data: { household: updated } };
     }
   );
@@ -99,18 +116,10 @@ export async function householdsRoutes(app: FastifyInstance): Promise<void> {
         })
         .returning();
 
+      emitHouseholdUpdated(request.user!.householdId);
       return {
         success: true,
-        data: {
-          invite: {
-            id: invite.id,
-            inviteCode: invite.inviteCode,
-            inviteLink: `/join/${invite.inviteCode}`,
-            email: invite.email,
-            role: invite.role,
-            expiresAt: invite.expiresAt,
-          },
-        },
+        data: { invite: toInviteResponse(invite) },
       };
     }
   );
@@ -127,7 +136,7 @@ export async function householdsRoutes(app: FastifyInstance): Promise<void> {
         ),
       });
 
-      return { success: true, data: { invites } };
+      return { success: true, data: { invites: invites.map(toInviteResponse) } };
     }
   );
 
@@ -146,6 +155,7 @@ export async function householdsRoutes(app: FastifyInstance): Promise<void> {
           )
         );
 
+      emitHouseholdUpdated(request.user!.householdId);
       return { success: true, data: { message: 'Invite revoked' } };
     }
   );
@@ -177,6 +187,7 @@ export async function householdsRoutes(app: FastifyInstance): Promise<void> {
         throw Errors.notFound('Member');
       }
 
+      emitHouseholdUpdated(request.user!.householdId);
       return { success: true, data: { member: updated } };
     }
   );
@@ -200,6 +211,7 @@ export async function householdsRoutes(app: FastifyInstance): Promise<void> {
           )
         );
 
+      emitHouseholdUpdated(request.user!.householdId);
       return { success: true, data: { message: 'Member removed' } };
     }
   );

@@ -67,6 +67,10 @@ OLLAMA_VLM_MODEL=minicpm-v
 OLLAMA_LLM_MODEL=qwen2.5:7b
 # HandwritingOCR API (handwritingocr.com) — set key to enable for handwritten recipes
 # HANDWRITING_OCR_API_KEY=
+# Bug reports — set webhook to relay reports through the Cloudflare Worker
+# (see worker/bug-report-relay/). Without these, reports are stored locally only.
+# BUG_REPORT_WEBHOOK_URL=https://homemanager-bug-relay.<account>.workers.dev
+# BUG_REPORT_WEBHOOK_SECRET=
 EOF
 }
 
@@ -566,29 +570,9 @@ case "${1:-help}" in
         (cd "$FRONTEND_DIR" && VITE_PORT=$FRONTEND_PORT VITE_BACKEND_URL="http://localhost:$BACKEND_PORT" npm run dev)
         ;;
 
-      docker)
-        # Everything in Docker
-        echo -e "${BLUE}Starting all services in Docker...${NC}"
-
-        if [ ! -f "$BACKEND_DIR/.env" ]; then
-          cat > "$BACKEND_DIR/.env" << EOF
-DB_PASSWORD=devpassword
-SESSION_SECRET=dev-session-secret-at-least-32-characters-long
-ENCRYPTION_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-PORT=3000
-CORS_ORIGINS=http://localhost:5173
-AUTO_MIGRATE=true
-EOF
-        fi
-
-        (cd "$BACKEND_DIR" && $COMPOSE up -d)
-        echo ""
-        echo -e "${GREEN}Running at http://localhost:3000${NC}"
-        ;;
-
       *)
         echo -e "${RED}Unknown target: $2${NC}"
-        echo "Use: start, start backend, start frontend, or start docker"
+        echo "Use: start, start backend, or start frontend"
         exit 1
         ;;
     esac
@@ -804,7 +788,6 @@ EOF
     echo -e "  ${GREEN}start${NC}                Start everything (backend + frontend)"
     echo -e "  ${GREEN}start backend${NC}        Start backend only"
     echo -e "  ${GREEN}start frontend${NC}       Start frontend only (backend must be running)"
-    echo -e "  ${GREEN}start docker${NC}         Start all services in Docker"
     echo -e "  ${GREEN}stop${NC}                 Stop all services"
     echo -e "  ${GREEN}restart${NC}              Restart all services"
     echo -e "  ${GREEN}rebuild${NC}              Rebuild backend Docker image (keeps data)"
@@ -835,6 +818,7 @@ EOF
     echo -e "  ${GREEN}clean${NC}                Remove everything (confirms first)"
     echo -e "  ${GREEN}prune${NC}                Full Docker cleanup including volumes (confirms first)"
     echo -e "  ${GREEN}help${NC}                 Show this help"
+    echo -e "  ${BLUE}Basis Remote (home-basis.com) cloud service has its own helper: cloud/dev.sh${NC}"
     echo ""
     echo -e "${YELLOW}Examples:${NC}"
     echo "  ./dev.sh start             # Start full stack"

@@ -2,6 +2,10 @@ import { FastifyInstance } from 'fastify';
 import { authMiddleware, requireMember } from '../../middleware/auth.middleware.js';
 import { Errors } from '../../lib/errors.js';
 import { logger } from '../../lib/logger.js';
+import { z } from 'zod';
+import { and, asc, desc, eq, sql } from 'drizzle-orm';
+import { db } from '../../config/database.js';
+import { imageParseSessions, recipeImportBatches } from '../../db/schema/index.js';
 import {
   createSession,
   processUploadedImage,
@@ -28,6 +32,283 @@ import type {
 } from '../../db/schema/image-parse.js';
 
 export async function imageParseRoutes(app: FastifyInstance): Promise<void> {
+  /**
+   * Photographing sessions you can walk away from.
+   *
+   * Parsing has always run in a worker, so closing the browser never stopped
+   * it — but nothing recorded that a group of scans belonged together, so
+   * there was nothing to come back to. These routes are that thread:
+   * photograph a binder, close the laptop, find the work again from a phone.
+   */
+  app.post(
+    '/batches',
+    { preHandler: [authMiddleware, requireMember()] },
+    async (request) => {
+      const { name } = z
+        .object({ name: z.string().max(200).optional() })
+        .parse(request.body ?? {});
+
+      const [batch] = await db
+        .insert(recipeImportBatches)
+        .values({
+          householdId: request.user!.householdId,
+          createdBy: request.user!.id,
+          name: name?.trim() || null,
+        })
+        .returning();
+
+      return { success: true, data: { batch } };
+    }
+  );
+
+  /**
+   * Batches with their progress counted from the scans themselves, so the
+   * numbers cannot drift from what actually happened.
+   */
+  app.get<{ Querystring: { status?: string } }>(
+    '/batches',
+    { preHandler: [authMiddleware, requireMember()] },
+    async (request) => {
+      const status = request.query.status === 'closed' ? 'closed' : 'open';
+
+      const batches = await db
+        .select({
+          id: recipeImportBatches.id,
+          name: recipeImportBatches.name,
+          status: recipeImportBatches.status,
+          createdAt: recipeImportBatches.createdAt,
+          updatedAt: recipeImportBatches.updatedAt,
+          total: sql<number>`count(${imageParseSessions.id})::int`,
+          // 'review' is where a scan waits to be used, so it is the count that
+          // answers "is it finished?".
+          ready: sql<number>`count(*) filter (where ${imageParseSessions.status} = 'review')::int`,
+          working: sql<number>`count(*) filter (where ${imageParseSessions.status} in ('uploading', 'processing'))::int`,
+          failed: sql<number>`count(*) filter (where ${imageParseSessions.status} = 'failed')::int`,
+        })
+        .from(recipeImportBatches)
+        .leftJoin(imageParseSessions, eq(imageParseSessions.batchId, recipeImportBatches.id))
+        .where(
+          and(
+            eq(recipeImportBatches.householdId, request.user!.householdId),
+            eq(recipeImportBatches.status, status)
+          )
+        )
+        .groupBy(recipeImportBatches.id)
+        .orderBy(desc(recipeImportBatches.updatedAt));
+
+      return { success: true, data: { batches } };
+    }
+  );
+
+  app.get<{ Params: { batchId: string } }>(
+    '/batches/:batchId',
+    { preHandler: [authMiddleware, requireMember()] },
+    async (request) => {
+      const batch = await db.query.recipeImportBatches.findFirst({
+        where: and(
+          eq(recipeImportBatches.id, request.params.batchId),
+          eq(recipeImportBatches.householdId, request.user!.householdId)
+        ),
+      });
+      if (!batch) throw Errors.notFound('Import batch', request.params.batchId);
+
+      const scans = await db
+        .select({
+          id: imageParseSessions.id,
+          status: imageParseSessions.status,
+          processingStage: imageParseSessions.processingStage,
+          detectedType: imageParseSessions.detectedType,
+          parseWarnings: imageParseSessions.parseWarnings,
+          consumedByRecipeId: imageParseSessions.consumedByRecipeId,
+          label: imageParseSessions.label,
+          createdAt: imageParseSessions.createdAt,
+        })
+        .from(imageParseSessions)
+        .where(
+          and(
+            eq(imageParseSessions.batchId, batch.id),
+            eq(imageParseSessions.householdId, request.user!.householdId)
+          )
+        )
+        .orderBy(asc(imageParseSessions.createdAt));
+
+      return { success: true, data: { batch, scans } };
+    }
+  );
+
+  /**
+   * The photograph itself.
+   *
+   * Needed to come back to a photographing session: without it, pages left
+   * from earlier are anonymous tiles, and naming or grouping them means
+   * guessing which is which. Same shape as the receipt-scan image route.
+   */
+  app.get<{ Params: { sessionId: string } }>(
+    '/:sessionId/image',
+    { preHandler: [authMiddleware, requireMember()] },
+    async (request, reply) => {
+      const scan = await db.query.imageParseSessions.findFirst({
+        where: and(
+          eq(imageParseSessions.id, request.params.sessionId),
+          eq(imageParseSessions.householdId, request.user!.householdId)
+        ),
+      });
+      if (!scan?.originalImagePath) throw Errors.notFound('Scan image', request.params.sessionId);
+
+      try {
+        const { readFile } = await import('node:fs/promises');
+        const buffer = await readFile(scan.originalImagePath);
+        return reply
+          .header('Content-Type', scan.imageMimeType ?? 'image/jpeg')
+          .header('Cache-Control', 'private, max-age=3600')
+          .send(buffer);
+      } catch {
+        // Swept, or never stored.
+        throw Errors.notFound('Scan image', request.params.sessionId);
+      }
+    }
+  );
+
+  /**
+   * Rename a page. Grouping later is the same operation: two scans of one
+   * recipe are two scans given the same name.
+   */
+  app.patch<{ Params: { sessionId: string } }>(
+    '/:sessionId/label',
+    { preHandler: [authMiddleware, requireMember()] },
+    async (request) => {
+      const { label } = z.object({ label: z.string().max(200) }).parse(request.body ?? {});
+
+      const [updated] = await db
+        .update(imageParseSessions)
+        .set({ label: label.trim() || null, updatedAt: new Date() })
+        .where(
+          and(
+            eq(imageParseSessions.id, request.params.sessionId),
+            eq(imageParseSessions.householdId, request.user!.householdId)
+          )
+        )
+        .returning({ id: imageParseSessions.id, label: imageParseSessions.label });
+
+      if (!updated) throw Errors.notFound('Scan', request.params.sessionId);
+      return { success: true, data: { scan: updated } };
+    }
+  );
+
+  /**
+   * The batch as recipes rather than as photographs.
+   *
+   * Pages wearing the same name are one recipe — that is what naming two
+   * pages alike means, and the person holding the binder is the only one who
+   * could have known it. Their text is joined in the order they were taken,
+   * because the back of a card continues the front and often mid-sentence.
+   *
+   * Composed here rather than in the browser so the grouping is one testable
+   * rule, and so a page that failed to read is left out by the same rule
+   * everywhere.
+   */
+  app.get<{ Params: { batchId: string } }>(
+    '/batches/:batchId/compose',
+    { preHandler: [authMiddleware, requireMember()] },
+    async (request) => {
+      const batch = await db.query.recipeImportBatches.findFirst({
+        where: and(
+          eq(recipeImportBatches.id, request.params.batchId),
+          eq(recipeImportBatches.householdId, request.user!.householdId)
+        ),
+      });
+      if (!batch) throw Errors.notFound('Import batch', request.params.batchId);
+
+      const scans = await db
+        .select({
+          id: imageParseSessions.id,
+          label: imageParseSessions.label,
+          rawText: imageParseSessions.rawText,
+          status: imageParseSessions.status,
+          createdAt: imageParseSessions.createdAt,
+        })
+        .from(imageParseSessions)
+        .where(
+          and(
+            eq(imageParseSessions.batchId, batch.id),
+            eq(imageParseSessions.householdId, request.user!.householdId)
+          )
+        )
+        .orderBy(asc(imageParseSessions.createdAt));
+
+      const groups = new Map<string, { label: string; sessionIds: string[]; parts: string[] }>();
+      let unread = 0;
+
+      for (const scan of scans) {
+        // Cancelled pages were replaced (by a crop, say) and failed ones have
+        // nothing to contribute.
+        if (scan.status === 'cancelled') continue;
+        if (!scan.rawText?.trim()) {
+          unread++;
+          continue;
+        }
+
+        // An unnamed page is its own recipe: nothing said otherwise.
+        const key = scan.label?.trim() || `#${scan.id}`;
+        const group = groups.get(key);
+        if (group) {
+          group.sessionIds.push(scan.id);
+          group.parts.push(scan.rawText.trim());
+        } else {
+          groups.set(key, {
+            label: scan.label?.trim() || 'Untitled page',
+            sessionIds: [scan.id],
+            parts: [scan.rawText.trim()],
+          });
+        }
+      }
+
+      return {
+        success: true,
+        data: {
+          recipes: [...groups.values()].map((group) => ({
+            label: group.label,
+            sessionIds: group.sessionIds,
+            pageCount: group.parts.length,
+            text: group.parts.join('\n\n'),
+          })),
+          unread,
+        },
+      };
+    }
+  );
+
+  app.patch<{ Params: { batchId: string } }>(
+    '/batches/:batchId',
+    { preHandler: [authMiddleware, requireMember()] },
+    async (request) => {
+      const { name, status } = z
+        .object({
+          name: z.string().max(200).optional(),
+          status: z.enum(['open', 'closed']).optional(),
+        })
+        .parse(request.body ?? {});
+
+      const [updated] = await db
+        .update(recipeImportBatches)
+        .set({
+          ...(name !== undefined ? { name: name.trim() || null } : {}),
+          ...(status !== undefined ? { status } : {}),
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(recipeImportBatches.id, request.params.batchId),
+            eq(recipeImportBatches.householdId, request.user!.householdId)
+          )
+        )
+        .returning();
+
+      if (!updated) throw Errors.notFound('Import batch', request.params.batchId);
+      return { success: true, data: { batch: updated } };
+    }
+  );
+
   // Get AI service status
   app.get(
     '/status',
@@ -74,6 +355,22 @@ export async function imageParseRoutes(app: FastifyInstance): Promise<void> {
         const targetType = fields?.targetType?.value as ParsedContentType | undefined;
         const extractionMode = (fields?.extractionMode?.value || 'accurate') as ExtractionMode;
 
+        // A batch id arrives from the client, so it is checked before a scan
+        // is filed under it — otherwise a photograph could be dropped into
+        // another household's session.
+        const requestedBatchId = fields?.batchId?.value;
+        let batchId: string | undefined;
+        if (requestedBatchId) {
+          const batch = await db.query.recipeImportBatches.findFirst({
+            where: and(
+              eq(recipeImportBatches.id, requestedBatchId),
+              eq(recipeImportBatches.householdId, request.user!.householdId)
+            ),
+          });
+          if (!batch) throw Errors.validation('That import batch does not exist.');
+          batchId = batch.id;
+        }
+
         logger.info({ targetType, extractionMode }, 'Creating session');
 
         // Create session
@@ -81,7 +378,9 @@ export async function imageParseRoutes(app: FastifyInstance): Promise<void> {
           request.user!.householdId,
           request.user!.id,
           targetType,
-          extractionMode
+          extractionMode,
+          batchId,
+          fields?.label?.value?.slice(0, 200)
         );
 
         logger.info({ sessionId }, 'Session created, processing image');

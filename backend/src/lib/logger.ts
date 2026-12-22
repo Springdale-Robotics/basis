@@ -1,4 +1,4 @@
-import pino from 'pino';
+import { pino } from 'pino';
 import { AsyncLocalStorage } from 'async_hooks';
 import { config } from '../config/index.js';
 
@@ -10,30 +10,48 @@ interface RequestContext {
 
 export const asyncLocalStorage = new AsyncLocalStorage<RequestContext>();
 
+/** Fields stripped from every log line. Exported so the redaction can be tested. */
+export const REDACT_PATHS = [
+  'req.headers.authorization',
+  'req.headers.cookie',
+  'password',
+  'passwordHash',
+  'token',
+  'credentials',
+  'secret',
+  '*.password',
+  '*.passwordHash',
+  '*.token',
+  '*.credentials',
+  '*.secret',
+  // Claude API key (Settings → AI Models). Named fields only: redacting every
+  // `key` would also strip system_settings keys and other diagnostics.
+  'apiKey',
+  '*.apiKey',
+  'claudeApiKey',
+  '*.claudeApiKey',
+  'req.body.apiKey',
+];
+
 export const logger = pino({
   level: config.LOG_LEVEL,
   formatters: {
-    level: (label) => ({ level: label }),
+    level: (label: string) => ({ level: label }),
   },
   mixin: () => {
     const store = asyncLocalStorage.getStore();
     return store || {};
   },
+  // Error objects have only non-enumerable properties, so an Error logged
+  // under a key without a serializer comes out as `{}` — which is how a
+  // production 500 ended up in the journal with no message or stack. Pino
+  // only serializes the `err` key by default; many call sites here use
+  // `error`, so serialize both.
+  serializers: {
+    error: pino.stdSerializers.err,
+  },
   redact: {
-    paths: [
-      'req.headers.authorization',
-      'req.headers.cookie',
-      'password',
-      'passwordHash',
-      'token',
-      'credentials',
-      'secret',
-      '*.password',
-      '*.passwordHash',
-      '*.token',
-      '*.credentials',
-      '*.secret',
-    ],
+    paths: REDACT_PATHS,
     remove: true,
   },
   transport:

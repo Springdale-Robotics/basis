@@ -1,13 +1,12 @@
 import argon2 from 'argon2';
 import { randomBytes } from 'crypto';
 import { db } from '../../config/database.js';
-import { redis } from '../../config/redis.js';
 import { users, sessions, households, memberInvites } from '../../db/schema/index.js';
-import { eq, and } from 'drizzle-orm';
+import { eq, and, ne } from 'drizzle-orm';
 import { config } from '../../config/index.js';
 import { Errors } from '../../lib/errors.js';
 import { logger } from '../../lib/logger.js';
-import type { LoginInput, RegisterInput, RegisterWithInviteInput } from './auth.schema.js';
+import type { LoginInput, RegisterWithInviteInput } from './auth.schema.js';
 import type { User, Session, Household, MemberInvite } from '../../db/schema/index.js';
 
 export interface AuthResult {
@@ -62,66 +61,6 @@ export async function login(
   };
 }
 
-export async function register(input: RegisterInput): Promise<AuthResult> {
-  const { email, password, displayName, householdId } = input;
-
-  // Check if household exists
-  const household = await db.query.households.findFirst({
-    where: eq(households.id, householdId),
-  });
-
-  if (!household) {
-    throw Errors.notFound('Household', householdId);
-  }
-
-  // Check if email already exists in household
-  const existingUser = await db.query.users.findFirst({
-    where: and(
-      eq(users.householdId, householdId),
-      eq(users.email, email.toLowerCase())
-    ),
-  });
-
-  if (existingUser) {
-    throw Errors.duplicate('email');
-  }
-
-  // Hash password
-  const passwordHash = await argon2.hash(password);
-
-  // Check if this is the first user (make them admin)
-  const existingUsers = await db
-    .select({ id: users.id })
-    .from(users)
-    .where(eq(users.householdId, householdId))
-    .limit(1);
-
-  const isFirstUser = existingUsers.length === 0;
-
-  // Create user
-  const [user] = await db
-    .insert(users)
-    .values({
-      householdId,
-      email: email.toLowerCase(),
-      passwordHash,
-      displayName,
-      role: isFirstUser ? 'admin' : 'member',
-    })
-    .returning();
-
-  // Create session
-  const session = await createSession(user.id);
-
-  const { passwordHash: _, ...userWithoutPassword } = user;
-
-  return {
-    user: userWithoutPassword,
-    session,
-    household,
-  };
-}
-
 export async function logout(sessionId: string): Promise<void> {
   await db.delete(sessions).where(eq(sessions.id, sessionId));
 }
@@ -131,9 +70,10 @@ export async function logoutAllSessions(
   exceptSessionId?: string
 ): Promise<void> {
   if (exceptSessionId) {
+    // Revoke every OTHER session for this user, keeping the caller signed in.
     await db
       .delete(sessions)
-      .where(and(eq(sessions.userId, userId), eq(sessions.id, exceptSessionId)));
+      .where(and(eq(sessions.userId, userId), ne(sessions.id, exceptSessionId)));
   } else {
     await db.delete(sessions).where(eq(sessions.userId, userId));
   }
@@ -199,33 +139,24 @@ export async function revokeSession(
     .where(and(eq(sessions.id, sessionId), eq(sessions.userId, userId)));
 }
 
-export async function createPasswordResetToken(email: string): Promise<string | null> {
-  const user = await db.query.users.findFirst({
-    where: eq(users.email, email.toLowerCase()),
+/**
+ * Admin-initiated password reset for a member of the same household.
+ *
+ * This is the recovery path for a locked-out family member: the instance has
+ * no mailer, so emailed reset links can't work. Revokes every session of the
+ * target user so a stolen session doesn't survive the reset.
+ */
+export async function adminResetPassword(
+  adminHouseholdId: string,
+  targetUserId: string,
+  newPassword: string
+): Promise<void> {
+  const target = await db.query.users.findFirst({
+    where: and(eq(users.id, targetUserId), eq(users.householdId, adminHouseholdId)),
   });
 
-  if (!user) {
-    return null;
-  }
-
-  const token = randomBytes(32).toString('hex');
-  const key = `password-reset:${token}`;
-
-  // Store token in Redis for 1 hour
-  await redis.set(key, user.id, 'EX', 3600);
-
-  return token;
-}
-
-export async function resetPassword(
-  token: string,
-  newPassword: string
-): Promise<boolean> {
-  const key = `password-reset:${token}`;
-  const userId = await redis.get(key);
-
-  if (!userId) {
-    return false;
+  if (!target) {
+    throw Errors.notFound('User');
   }
 
   const passwordHash = await argon2.hash(newPassword);
@@ -233,15 +164,9 @@ export async function resetPassword(
   await db
     .update(users)
     .set({ passwordHash, updatedAt: new Date() })
-    .where(eq(users.id, userId));
+    .where(eq(users.id, targetUserId));
 
-  // Delete token
-  await redis.del(key);
-
-  // Invalidate all sessions
-  await db.delete(sessions).where(eq(sessions.userId, userId));
-
-  return true;
+  await db.delete(sessions).where(eq(sessions.userId, targetUserId));
 }
 
 export async function changePassword(
@@ -357,26 +282,37 @@ export async function registerWithInvite(
   // Hash password
   const passwordHash = await argon2.hash(password);
 
-  // Create user with invite's role
-  const [user] = await db
-    .insert(users)
-    .values({
-      householdId: household.id,
-      email: email.toLowerCase(),
-      passwordHash,
-      displayName,
-      role: invite.role,
-    })
-    .returning();
+  // Claim the invite and create the user atomically. The claim is a
+  // conditional UPDATE on status='pending' so two concurrent submissions of
+  // a single-use code can't both succeed; a failed user insert (duplicate
+  // email) rolls the claim back so the invite stays usable.
+  const user = await db.transaction(async (tx) => {
+    const claimed = await tx
+      .update(memberInvites)
+      .set({
+        status: 'accepted',
+        acceptedAt: new Date(),
+      })
+      .where(and(eq(memberInvites.id, invite.id), eq(memberInvites.status, 'pending')))
+      .returning({ id: memberInvites.id });
 
-  // Mark invite as accepted
-  await db
-    .update(memberInvites)
-    .set({
-      status: 'accepted',
-      acceptedAt: new Date(),
-    })
-    .where(eq(memberInvites.id, invite.id));
+    if (claimed.length === 0) {
+      throw Errors.validation('This invite has already been used');
+    }
+
+    const [created] = await tx
+      .insert(users)
+      .values({
+        householdId: household.id,
+        email: email.toLowerCase(),
+        passwordHash,
+        displayName,
+        role: invite.role,
+      })
+      .returning();
+
+    return created;
+  });
 
   // Create session
   const session = await createSession(user.id, undefined, ipAddress, userAgent);

@@ -1,4 +1,4 @@
-import { apiGet, apiPatch, apiPost } from './client';
+import { apiGet, apiPatch, apiPost, apiDelete } from './client';
 
 export type TailscaleIssue =
   | 'not_installed'
@@ -33,6 +33,38 @@ export interface CloudflaredStatus {
   running: boolean;
   lastError?: string;
   issues: CloudflaredIssue[];
+  /** Local origin the tunnel should forward to (dashboard Service value). */
+  localServiceUrl?: string;
+}
+
+export type BasisRemoteIssue =
+  | 'not_installed'
+  | 'spawn_failed'
+  | 'child_exited'
+  | 'unknown_error';
+
+export interface BasisRemoteHeartbeat {
+  status?: 'active' | 'suspended' | 'canceled';
+  tier?: string;
+  usage?: {
+    monthGB: number;
+    capGB: number;
+  };
+  fetchedAt?: string;
+  stale: boolean;
+  authFailed?: boolean;
+}
+
+export interface BasisRemoteStatus {
+  installed: boolean;
+  version?: string;
+  running: boolean;
+  lastError?: string;
+  issues: BasisRemoteIssue[];
+  hostname?: string;
+  subdomain?: string;
+  claimed: boolean;
+  heartbeat?: BasisRemoteHeartbeat;
 }
 import type { HouseholdSettings, ThemeConfig } from '@/types/models';
 
@@ -40,7 +72,8 @@ export type RemoteAccessMode =
   | 'local_only'
   | 'cloudflare'
   | 'tailscale'
-  | 'custom_domain';
+  | 'custom_domain'
+  | 'basis_remote';
 
 export interface RemoteAccessSettings {
   mode: RemoteAccessMode;
@@ -49,6 +82,17 @@ export interface RemoteAccessSettings {
   cloudflare?: {
     tunnelId: string;
     tunnelToken: string;
+  };
+  /** Managed by the basis-remote routes; tunnelToken is redacted to '***' on read. */
+  basisRemote?: {
+    tenantId: string;
+    subdomain: string;
+    hostname: string;
+    tunnelToken: string;
+    relay: {
+      serverAddr: string;
+      serverPort: number;
+    };
   };
   tailscale?: {
     hostname: string;
@@ -161,6 +205,25 @@ export const settingsApi = {
       '/settings/remote-access/cloudflare/disconnect'
     ),
 
+  getBasisRemoteStatus: () =>
+    apiGet<BasisRemoteStatus>('/settings/remote-access/basis-remote/status'),
+
+  claimBasisRemote: (claimCode: string) =>
+    apiPost<{ status: BasisRemoteStatus; hostname: string; publicUrl: string }>(
+      '/settings/remote-access/basis-remote/claim',
+      { claimCode }
+    ),
+
+  connectBasisRemote: () =>
+    apiPost<{ status: BasisRemoteStatus }>(
+      '/settings/remote-access/basis-remote/connect'
+    ),
+
+  disconnectBasisRemote: () =>
+    apiPost<{ message: string }>(
+      '/settings/remote-access/basis-remote/disconnect'
+    ),
+
   testRemoteUrl: (url: string) =>
     apiPost<{ ok: boolean; status?: number; elapsedMs: number; reason?: string }>(
       '/settings/remote-access/test-url',
@@ -186,4 +249,63 @@ export const settingsApi = {
       distro?: string;
       cloudflaredLocalPath: string | null;
     }>('/install/host-info'),
+
+  getVersionInfo: (includePrerelease = true) =>
+    apiGet<{
+      current: string;
+      productionInstall: boolean;
+      latest: {
+        version: string;
+        tag: string;
+        name: string;
+        body: string;
+        prerelease: boolean;
+        publishedAt: string;
+        url: string;
+        tarball?: string;
+      } | null;
+      updateAvailable: boolean;
+      checkError?: string;
+    }>(`/install/version?prerelease=${includePrerelease}`),
+
+  listSystemBackups: () =>
+    apiGet<{
+      backups: Array<{ filename: string; bytes: number; mtime: string }>;
+      backupDir: string;
+      pgDumpAvailable: boolean;
+      pgDumpVersion?: string;
+    }>('/system/backups'),
+
+  createSystemBackup: () =>
+    apiPost<{ filename: string; bytes: number; elapsedMs: number }>('/system/backups'),
+
+  deleteSystemBackup: (filename: string) =>
+    apiDelete<{ message: string }>(`/system/backups/${encodeURIComponent(filename)}`),
+
+  restoreSystemBackup: (filename: string) =>
+    apiPost<{ filename: string; elapsedMs: number; message: string }>(
+      `/system/backups/${encodeURIComponent(filename)}/restore`
+    ),
+
+  getSystemStatus: () =>
+    apiGet<{
+      version: string;
+      backendUptimeSec: number;
+      hostUptimeSec?: number;
+      services: Array<{
+        name: string;
+        state: 'active' | 'inactive' | 'failed' | 'unknown' | 'not-installed';
+        uptimeSec?: number;
+      }>;
+      storage: {
+        path: string;
+        totalBytes?: number;
+        freeBytes?: number;
+        usedBytes?: number;
+        error?: string;
+      };
+      database: { bytes?: number; error?: string };
+      lastBackup: { filename?: string; mtime?: string; bytes?: number };
+      timestamp: string;
+    }>('/system/status'),
 };

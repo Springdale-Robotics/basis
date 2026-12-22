@@ -1,15 +1,17 @@
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Plus, Grid, List, Search, Clock, Users, Upload, ChefHat } from 'lucide-react';
+import { Plus, Grid, List, Clock, Users, Upload, ChefHat, Camera } from 'lucide-react';
 import { PageHeader } from '@/components/layout/PageHeader';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
-import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { EmptyState } from '@/components/shared/EmptyState';
+import { SearchInput } from '@/components/shared/SearchInput';
+import { ErrorState } from '@/components/shared/ErrorState';
+import { getErrorMessage } from '@/lib/api-error';
 import { RecipeForm, type RecipeImageChange } from '@/components/recipes/RecipeForm';
 import { ImportRecipeDialog } from './ImportRecipeDialog';
 import { recipesApi } from '@/api/recipes';
@@ -30,7 +32,7 @@ export function RecipesPage() {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['recipes', search],
     queryFn: () => recipesApi.list({ search: search || undefined }),
   });
@@ -42,8 +44,8 @@ export function RecipesPage() {
 
   const createMutation = useMutation({
     mutationFn: async ({ formData, imageChange }: { formData: RecipeFormData; imageChange: RecipeImageChange }) => {
-      const prepTime = formData.prepTime || formData.prepTimeMinutes;
-      const cookTime = formData.cookTime || formData.cookTimeMinutes;
+      const prepTime = formData.prepTime;
+      const cookTime = formData.cookTime;
 
       // Create the recipe first
       const result = await recipesApi.create({
@@ -71,6 +73,8 @@ export function RecipesPage() {
         await recipesApi.uploadImage(recipeId, imageChange.file);
       } else if (imageChange.type === 'url' && imageChange.url) {
         await recipesApi.uploadImageFromUrl(recipeId, imageChange.url);
+      } else if (imageChange.type === 'fileId' && imageChange.fileId) {
+        await recipesApi.uploadImageFromFile(recipeId, imageChange.fileId);
       }
 
       return result;
@@ -83,7 +87,7 @@ export function RecipesPage() {
     onError: (error) => {
       toast({
         title: 'Error',
-        description: error instanceof Error ? error.message : 'Failed to create recipe',
+        description: getErrorMessage(error),
         variant: 'destructive',
       });
     },
@@ -105,6 +109,14 @@ export function RecipesPage() {
         description="Your recipe collection"
         actions={
           <div className="flex gap-2">
+            {/* A binder is a different job from importing one recipe: the
+                camera stays open and the reading happens later. */}
+            <Button variant="outline" asChild>
+              <Link to="/recipes/capture">
+                <Camera className="mr-2 h-4 w-4" />
+                Photograph
+              </Link>
+            </Button>
             <Button variant="outline" onClick={() => { setImportDefaultTab(undefined); setImportOpen(true); }}>
               <Upload className="mr-2 h-4 w-4" />
               Import
@@ -119,15 +131,11 @@ export function RecipesPage() {
 
       {/* Filters */}
       <div className="mb-6 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div className="relative max-w-sm">
-          <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            placeholder="Search recipes..."
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            className="pl-9"
-          />
-        </div>
+        <SearchInput
+          placeholder="Search recipes..."
+          onChange={setSearch}
+          className="max-w-sm"
+        />
 
         <div className="flex items-center gap-2">
           <Button
@@ -159,6 +167,12 @@ export function RecipesPage() {
             <Skeleton key={i} className={viewMode === 'grid' ? 'h-64' : 'h-24'} />
           ))}
         </div>
+      ) : isError ? (
+        <ErrorState
+          title="Couldn't load recipes"
+          error={error}
+          onRetry={refetch}
+        />
       ) : recipes.length === 0 ? (
         <EmptyState
           title="No recipes yet"

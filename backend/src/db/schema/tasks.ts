@@ -8,11 +8,12 @@ import {
   boolean,
   pgEnum,
   check,
+  unique,
 } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
-import { households } from './households';
-import { users } from './users';
-import { groups } from './groups';
+import { households } from './households.js';
+import { users } from './users.js';
+import { groups } from './groups.js';
 
 export const taskKindEnum = pgEnum('task_kind', ['task', 'chore']);
 export const taskStatusEnum = pgEnum('task_status', ['pending', 'completed']);
@@ -29,8 +30,7 @@ export const tasks = pgTable(
       .notNull()
       .references(() => households.id, { onDelete: 'cascade' }),
     createdBy: uuid('created_by')
-      .notNull()
-      .references(() => users.id, { onDelete: 'cascade' }),
+      .references(() => users.id, { onDelete: 'set null' }),
 
     kind: taskKindEnum('kind').notNull().default('task'),
     title: varchar('title', { length: 255 }).notNull(),
@@ -81,18 +81,25 @@ export const tasks = pgTable(
   ],
 );
 
-export const rewards = pgTable('rewards', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  householdId: uuid('household_id')
-    .notNull()
-    .references(() => households.id, { onDelete: 'cascade' }),
-  userId: uuid('user_id')
-    .notNull()
-    .references(() => users.id, { onDelete: 'cascade' }),
-  points: integer('points').default(0).notNull(),
-  lifetimePoints: integer('lifetime_points').default(0).notNull(),
-  updatedAt: timestamp('updated_at').defaultNow().notNull(),
-});
+export const rewards = pgTable(
+  'rewards',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    householdId: uuid('household_id')
+      .notNull()
+      .references(() => households.id, { onDelete: 'cascade' }),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    points: integer('points').default(0).notNull(),
+    lifetimePoints: integer('lifetime_points').default(0).notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    // One reward balance per user — completion awards upsert against this.
+    unique('rewards_household_user_unique').on(table.householdId, table.userId),
+  ],
+);
 
 export const rewardHistory = pgTable('reward_history', {
   id: uuid('id').primaryKey().defaultRandom(),

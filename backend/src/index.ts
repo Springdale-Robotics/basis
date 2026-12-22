@@ -5,8 +5,10 @@ import { redis } from './config/redis.js';
 import { logger } from './lib/logger.js';
 import { config } from './config/index.js';
 import { db } from './config/database.js';
-import { households } from './db/schema/index.js';
 import { resumeTunnel, stopTunnel as stopCloudflareTunnel } from './lib/cloudflared.js';
+import { resumeBasisRemote, stopBasisRemote } from './lib/basis-remote.js';
+import { probeSharp } from './lib/sharp.js';
+import { reportServerError } from './lib/error-reporter.js';
 
 const signals = ['SIGINT', 'SIGTERM'];
 let isShuttingDown = false;
@@ -25,32 +27,44 @@ async function main(): Promise<void> {
     initializeWebSocket(app.server);
     logger.info('WebSocket server attached');
 
-    // Initialize background workers
-    await initializeWorkers();
-
-    // Schedule recurring jobs
-    await scheduleRecurringJobs();
+    // Initialize background workers in-process, unless a dedicated worker
+    // process owns them (WORKERS_IN_PROCESS=false, set by the native systemd
+    // install where basis-worker.service runs dist/worker.js).
+    if (config.WORKERS_IN_PROCESS) {
+      await initializeWorkers();
+      await scheduleRecurringJobs();
+    } else {
+      logger.info('WORKERS_IN_PROCESS=false — background jobs run in the dedicated worker process');
+    }
 
     // Start server
     await app.listen({ port: config.PORT, host: '0.0.0.0' });
     logger.info({ port: config.PORT }, 'Server listening');
 
-    // Resume Cloudflare tunnel if one was previously configured. Looks at the
-    // first household with a stored token — matches Tailscale's single-host
-    // assumption (one backend, one tunnel).
+    // Probe the optional native image library (sharp) without blocking or
+    // crashing startup — surfaces a missing/broken binary in the journal up
+    // front instead of only when a user first uploads an image.
+    void probeSharp();
+
+    // Resume the remote-access tunnel if one was previously configured. Looks
+    // at the first household with a stored token — matches Tailscale's
+    // single-host assumption (one backend, one tunnel).
     void (async () => {
       try {
         const all = await db.query.households.findMany({ columns: { settings: true } });
         for (const h of all) {
           const remote = (h.settings as any)?.remoteAccess;
-          const token = remote?.cloudflare?.tunnelToken;
-          if (token && remote?.mode === 'cloudflare') {
-            await resumeTunnel(token);
+          if (remote?.mode === 'cloudflare' && remote?.cloudflare?.tunnelToken) {
+            await resumeTunnel(remote.cloudflare.tunnelToken);
+            break;
+          }
+          if (remote?.mode === 'basis_remote' && remote?.basisRemote?.tunnelToken) {
+            await resumeBasisRemote(remote.basisRemote);
             break;
           }
         }
       } catch (err) {
-        logger.warn({ err }, 'Failed to resume Cloudflare tunnel');
+        logger.warn({ err }, 'Failed to resume remote-access tunnel');
       }
     })();
 
@@ -72,9 +86,10 @@ async function main(): Promise<void> {
       }, timeoutMs);
 
       try {
-        // Stop the Cloudflare tunnel child before everything else so it gets a
+        // Stop the tunnel children before everything else so they get a
         // clean SIGTERM rather than being orphaned.
         stopCloudflareTunnel();
+        stopBasisRemote();
 
         // Stop accepting new connections first
         await Promise.race([
@@ -111,7 +126,11 @@ async function main(): Promise<void> {
     // Handle uncaught exceptions
     process.on('uncaughtException', (error) => {
       logger.fatal({ error, message: error?.message, stack: error?.stack }, 'Uncaught exception');
-      shutdown('uncaughtException');
+      // Report before tearing down (best-effort, short timeout), then shut down
+      // regardless of whether delivery succeeded.
+      void reportServerError('uncaughtException', error, {}, 2_000).finally(() =>
+        shutdown('uncaughtException')
+      );
     });
 
     // Handle unhandled promise rejections
@@ -119,7 +138,9 @@ async function main(): Promise<void> {
       const message = reason instanceof Error ? reason.message : String(reason);
       const stack = reason instanceof Error ? reason.stack : undefined;
       logger.fatal({ reason, message, stack }, 'Unhandled promise rejection');
-      shutdown('unhandledRejection');
+      void reportServerError('unhandledRejection', reason, {}, 2_000).finally(() =>
+        shutdown('unhandledRejection')
+      );
     });
   } catch (error) {
     logger.fatal({ error, errorMessage: error instanceof Error ? error.message : String(error), errorStack: error instanceof Error ? error.stack : undefined }, 'Failed to start server');

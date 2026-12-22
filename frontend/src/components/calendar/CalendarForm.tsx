@@ -32,23 +32,15 @@ import {
 } from '@/components/ui/select';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Badge } from '@/components/ui/badge';
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
-import { calendarsApi, type PermissionLevel } from '@/api/calendars';
-import { IntraHouseholdAccess } from '@/components/calendar/CalendarSharingDialog';
+import { ConfirmDialog } from '@/components/shared/ConfirmDialog';
+import { calendarsApi } from '@/api/calendars';
+import { IntraHouseholdAccess } from '@/components/calendar/IntraHouseholdAccess';
 import type { Calendar } from '@/types/models';
 import { toast } from '@/hooks/useToast';
 import { useTheme } from '@/hooks/useTheme';
 import { useCalendarColor } from '@/hooks/useCalendarColor';
 import { COLOR_PALETTES, getColorForIndex } from '@/lib/theme-presets';
+import { copyToClipboard as copyText } from '@/lib/clipboard';
 
 export type CalendarAccessPreset =
   | 'everyone'      // No rules: every household member gets edit
@@ -76,12 +68,6 @@ interface CalendarFormProps {
   initialTab?: 'general' | 'sharing' | 'public';
 }
 
-const permissionLabels: Record<PermissionLevel, string> = {
-  view_busy: 'Busy/Free Only',
-  view: 'View Events',
-  edit: 'Edit Events',
-};
-
 export function CalendarForm({
   open,
   onOpenChange,
@@ -100,8 +86,7 @@ export function CalendarForm({
   const [activeTab, setActiveTab] = useState('general');
   const [copiedField, setCopiedField] = useState<'feed' | 'webcal' | null>(null);
   const [showRevokeDialog, setShowRevokeDialog] = useState(false);
-  const [shareHouseholdId, setShareHouseholdId] = useState<string>('');
-  const [sharePermission, setSharePermission] = useState<PermissionLevel>('view');
+  const [showDeleteDialog, setShowDeleteDialog] = useState(false);
 
   const {
     register,
@@ -129,51 +114,11 @@ export function CalendarForm({
   const selectedType = watch('type');
   const selectedColor = getColorForIndex(colorPalette, selectedColorIndex);
 
-  // Fetch connected households for sharing
-  const { data: householdsData } = useQuery({
-    queryKey: ['connected-households'],
-    queryFn: () => calendarsApi.getConnectedHouseholds(),
-    enabled: open && isEditing,
-  });
-
-  // Fetch current shares for this calendar
-  const { data: sharesData, isLoading: sharesLoading } = useQuery({
-    queryKey: ['calendar-shares', calendar?.id],
-    queryFn: () => calendarsApi.getCalendarShares(calendar!.id),
-    enabled: open && isEditing && !!calendar?.id,
-  });
-
   // Fetch public link status
   const { data: linkStatus, isLoading: linkLoading } = useQuery({
     queryKey: ['calendar-public-link', calendar?.id],
     queryFn: () => calendarsApi.getPublicLinkStatus(calendar!.id),
     enabled: open && isEditing && !!calendar?.id,
-  });
-
-  // Share calendar mutation
-  const shareMutation = useMutation({
-    mutationFn: ({ householdId, permissionLevel }: { householdId: string; permissionLevel: PermissionLevel }) =>
-      calendarsApi.shareCalendar(calendar!.id, { householdId, permissionLevel }),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['calendar-shares', calendar?.id] });
-      setShareHouseholdId('');
-      toast({ title: 'Calendar Shared', description: 'Calendar has been shared successfully.' });
-    },
-    onError: () => {
-      toast({ title: 'Failed to Share', description: 'Could not share calendar.', variant: 'destructive' });
-    },
-  });
-
-  // Remove share mutation
-  const removeShareMutation = useMutation({
-    mutationFn: (shareId: string) => calendarsApi.removeShare(calendar!.id, shareId),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['calendar-shares', calendar?.id] });
-      toast({ title: 'Share Removed', description: 'Calendar share has been removed.' });
-    },
-    onError: () => {
-      toast({ title: 'Failed to Remove', description: 'Could not remove share.', variant: 'destructive' });
-    },
   });
 
   // Generate public link mutation
@@ -202,6 +147,12 @@ export function CalendarForm({
   });
 
   useEffect(() => {
+    if (!open) {
+      // Parent closed the dialog (e.g. after a successful delete) — make sure
+      // nested confirmation dialogs don't outlive it.
+      setShowDeleteDialog(false);
+      setShowRevokeDialog(false);
+    }
     if (open) {
       setActiveTab(initialTab);
       if (calendar) {
@@ -231,19 +182,13 @@ export function CalendarForm({
   };
 
   const copyToClipboard = async (text: string, field: 'feed' | 'webcal') => {
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyText(text)) {
       setCopiedField(field);
       setTimeout(() => setCopiedField(null), 2000);
       toast({ title: 'Copied!', description: 'Link copied to clipboard.' });
-    } catch {
+    } else {
       toast({ title: 'Copy Failed', description: 'Could not copy to clipboard.', variant: 'destructive' });
     }
-  };
-
-  const handleShare = () => {
-    if (!shareHouseholdId) return;
-    shareMutation.mutate({ householdId: shareHouseholdId, permissionLevel: sharePermission });
   };
 
   const goToSettings = () => {
@@ -251,15 +196,10 @@ export function CalendarForm({
     navigate('/settings/calendars');
   };
 
-  // Get households that haven't been shared with yet
-  const availableHouseholds = householdsData?.households?.filter(
-    (h) => !sharesData?.shares?.some((s) => s.householdId === h.id)
-  ) || [];
-
   return (
     <>
       <Dialog open={open} onOpenChange={handleClose}>
-        <DialogContent className="sm:max-w-[500px]">
+        <DialogContent className="sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>{isEditing ? 'Calendar Settings' : 'New Calendar'}</DialogTitle>
           </DialogHeader>
@@ -331,7 +271,7 @@ export function CalendarForm({
                       <Button
                         type="button"
                         variant="destructive"
-                        onClick={onDelete}
+                        onClick={() => setShowDeleteDialog(true)}
                         disabled={isSubmitting || isDeleting}
                       >
                         {isDeleting && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
@@ -363,109 +303,11 @@ export function CalendarForm({
                   </div>
                 )}
 
-                {/* Connected-household sharing (cross-household) */}
-                <div className="space-y-2">
-                  <Label className="text-xs uppercase tracking-wide text-muted-foreground">
-                    Connected households
-                  </Label>
-                  {sharesLoading ? (
-                    <div className="flex justify-center py-8">
-                      <Loader2 className="h-6 w-6 animate-spin" />
-                    </div>
-                  ) : (
-                    <>
-                      {/* Current Shares */}
-                    {sharesData?.shares && sharesData.shares.length > 0 && (
-                      <div className="space-y-2">
-                        <Label>Shared With</Label>
-                        <div className="space-y-2">
-                          {sharesData.shares.map((share) => (
-                            <div
-                              key={share.id}
-                              className="flex items-center justify-between rounded-md border p-2"
-                            >
-                              <div>
-                                <span className="font-medium">{share.householdName}</span>
-                                <Badge variant="outline" className="ml-2 text-xs">
-                                  {permissionLabels[share.permissionLevel as PermissionLevel]}
-                                </Badge>
-                              </div>
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                onClick={() => removeShareMutation.mutate(share.id)}
-                                disabled={removeShareMutation.isPending}
-                              >
-                                {removeShareMutation.isPending ? (
-                                  <Loader2 className="h-4 w-4 animate-spin" />
-                                ) : (
-                                  <Trash2 className="h-4 w-4 text-destructive" />
-                                )}
-                              </Button>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Add New Share */}
-                    {availableHouseholds.length > 0 && (
-                      <div className="space-y-2">
-                        <Label>Share with Household</Label>
-                        <div className="flex gap-2">
-                          <Select value={shareHouseholdId} onValueChange={setShareHouseholdId}>
-                            <SelectTrigger className="flex-1">
-                              <SelectValue placeholder="Select household" />
-                            </SelectTrigger>
-                            <SelectContent>
-                              {availableHouseholds.map((h) => (
-                                <SelectItem key={h.id} value={h.id}>
-                                  {h.name}
-                                </SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
-                          <Select
-                            value={sharePermission}
-                            onValueChange={(v) => setSharePermission(v as PermissionLevel)}
-                          >
-                            <SelectTrigger className="w-[140px]">
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              <SelectItem value="view_busy">Busy/Free Only</SelectItem>
-                              <SelectItem value="view">View Events</SelectItem>
-                              <SelectItem value="edit">Edit Events</SelectItem>
-                            </SelectContent>
-                          </Select>
-                          <Button
-                            onClick={handleShare}
-                            disabled={!shareHouseholdId || shareMutation.isPending}
-                          >
-                            {shareMutation.isPending ? (
-                              <Loader2 className="h-4 w-4 animate-spin" />
-                            ) : (
-                              'Share'
-                            )}
-                          </Button>
-                        </div>
-                      </div>
-                    )}
-
-                    {availableHouseholds.length === 0 && (!sharesData?.shares || sharesData.shares.length === 0) && (
-                      <p className="text-sm text-muted-foreground py-4 text-center">
-                        No connected households to share with. Connect with other households first.
-                      </p>
-                    )}
-
-                    <DialogFooter className="pt-4">
-                      <Button variant="outline" onClick={handleClose}>
-                        Close
-                      </Button>
-                    </DialogFooter>
-                  </>
-                  )}
-                </div>
+                <DialogFooter className="pt-4">
+                  <Button variant="outline" onClick={handleClose}>
+                    Close
+                  </Button>
+                </DialogFooter>
               </TabsContent>
 
               {/* Public Link Tab */}
@@ -499,7 +341,7 @@ export function CalendarForm({
                 ) : (
                   <div className="space-y-4">
                     <div className="flex items-center gap-2">
-                      <Badge variant="outline" className="bg-green-50 text-green-700 border-green-200">
+                      <Badge variant="outline" className="bg-success-muted text-success-muted-foreground border-success/30">
                         Public Access Enabled
                       </Badge>
                     </div>
@@ -520,7 +362,7 @@ export function CalendarForm({
                           onClick={() => copyToClipboard(linkStatus.webcalUrl!, 'webcal')}
                         >
                           {copiedField === 'webcal' ? (
-                            <Check className="h-3 w-3 text-green-500" />
+                            <Check className="h-3 w-3 text-success" />
                           ) : (
                             <Copy className="h-3 w-3" />
                           )}
@@ -549,7 +391,7 @@ export function CalendarForm({
                           onClick={() => copyToClipboard(linkStatus.feedUrl!, 'feed')}
                         >
                           {copiedField === 'feed' ? (
-                            <Check className="h-3 w-3 text-green-500" />
+                            <Check className="h-3 w-3 text-success" />
                           ) : (
                             <Copy className="h-3 w-3" />
                           )}
@@ -706,29 +548,28 @@ export function CalendarForm({
       </Dialog>
 
       {/* Revoke Confirmation Dialog */}
-      <AlertDialog open={showRevokeDialog} onOpenChange={setShowRevokeDialog}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Revoke Public Access?</AlertDialogTitle>
-            <AlertDialogDescription>
-              External calendar apps that have subscribed to this calendar will
-              no longer be able to access it. You can create a new link at any time.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={() => revokeLinkMutation.mutate()}
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-            >
-              {revokeLinkMutation.isPending && (
-                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-              )}
-              Revoke Access
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmDialog
+        open={showRevokeDialog}
+        onOpenChange={setShowRevokeDialog}
+        title="Revoke Public Access?"
+        description="External calendar apps that have subscribed to this calendar will no longer be able to access it. You can create a new link at any time."
+        confirmText="Revoke Access"
+        variant="destructive"
+        isPending={revokeLinkMutation.isPending}
+        onConfirm={() => revokeLinkMutation.mutate()}
+      />
+
+      {/* Delete Calendar Confirmation Dialog */}
+      <ConfirmDialog
+        open={showDeleteDialog}
+        onOpenChange={setShowDeleteDialog}
+        title={calendar?.name ? `Delete "${calendar.name}"?` : 'Delete calendar?'}
+        description="This calendar and all of its events will be permanently deleted. This action cannot be undone."
+        confirmText="Delete"
+        variant="destructive"
+        isPending={isDeleting ?? false}
+        onConfirm={() => onDelete?.()}
+      />
     </>
   );
 }

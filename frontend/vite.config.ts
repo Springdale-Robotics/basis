@@ -7,7 +7,12 @@ export default defineConfig({
   plugins: [
     react(),
     VitePWA({
-      registerType: 'autoUpdate',
+      // 'prompt', not 'autoUpdate': autoUpdate reloads the page the moment a
+      // new worker activates, which throws away unsaved work mid-import. The
+      // new worker waits until the user accepts the banner in UpdatePrompt.
+      // Note the generated register module only calls onNeedRefresh in this
+      // mode — under 'autoUpdate' that callback is dead code.
+      registerType: 'prompt',
       includeAssets: ['favicon.ico', 'apple-touch-icon.png'],
       manifest: {
         name: 'Basis',
@@ -32,6 +37,10 @@ export default defineConfig({
         // Lists is the offline-critical surface (shopping & packing in places
         // with bad signal). Other modules can opt in by adding more handlers.
         navigateFallbackDenylist: [/^\/api/, /^\/socket\.io/],
+        // Main bundle is currently ~2.1 MB (530 kB gzipped) — over workbox's
+        // 2 MiB default. Bumping until we code-split. See chunkSizeWarning in
+        // build output.
+        maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
         runtimeCaching: [
           {
             urlPattern: /\/api\/v1\/lists(\?|\/|$).*/,

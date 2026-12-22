@@ -1,7 +1,4 @@
-import { emitToHousehold, emitToUser, emitToRoom, broadcastToConnectedHouseholds } from './index.js';
-import { db } from '../config/database.js';
-import { connectedHouseholds, sharedResources } from '../db/schema/index.js';
-import { eq, and } from 'drizzle-orm';
+import { emitToHousehold, emitToUser, emitToRoom } from './index.js';
 
 // Event type definitions
 export interface CalendarEventPayload {
@@ -12,7 +9,8 @@ export interface CalendarEventPayload {
 }
 
 export interface InventoryEventPayload {
-  itemId: string;
+  itemId?: string;
+  areaId?: string;
   locationId?: string;
   action: 'created' | 'updated' | 'deleted' | 'quantity_changed' | 'low_stock' | 'expiring';
   item?: Record<string, unknown>;
@@ -31,10 +29,15 @@ export interface RecipeEventPayload {
 }
 
 export interface FileEventPayload {
-  fileId: string;
+  fileId?: string;
   folderId?: string;
-  action: 'uploaded' | 'deleted' | 'moved';
+  action: 'uploaded' | 'updated' | 'deleted' | 'moved';
   file?: Record<string, unknown>;
+}
+
+export interface MealPlanEventPayload {
+  mealPlanId?: string;
+  action: 'created' | 'updated' | 'deleted' | 'cooked';
 }
 
 export interface NotificationEventPayload {
@@ -54,14 +57,6 @@ export interface DeviceEventPayload {
   deviceId: string;
   action: 'registered' | 'updated' | 'removed' | 'status_changed';
   device?: Record<string, unknown>;
-}
-
-export interface SyncEventPayload {
-  syncId: string;
-  resourceType: string;
-  resourceId: string;
-  action: 'pending' | 'completed' | 'failed';
-  fromHouseholdId: string;
 }
 
 export interface InventoryConfidencePayload {
@@ -176,24 +171,22 @@ export function emitTaskDeleted(householdId: string, taskId: string): void {
 }
 
 // Recipe events
-export async function emitRecipeEvent(householdId: string, payload: RecipeEventPayload): Promise<void> {
+export function emitRecipeEvent(householdId: string, payload: RecipeEventPayload): void {
   emitToHousehold(householdId, 'recipe:update', payload);
+}
 
-  // If recipe is shared, notify connected households
-  if (payload.action === 'updated' || payload.action === 'deleted') {
-    const sharedWith = await db.query.sharedResources.findMany({
-      where: and(
-        eq(sharedResources.resourceType, 'recipe'),
-        eq(sharedResources.resourceId, payload.recipeId),
-        eq(sharedResources.fromHouseholdId, householdId)
-      ),
-    });
+export function emitRecipeDeleted(householdId: string, recipeId: string): void {
+  emitToHousehold(householdId, 'recipe:delete', { recipeId });
+}
 
-    const connectedIds = sharedWith.map(s => s.toHouseholdId);
-    if (connectedIds.length > 0) {
-      await broadcastToConnectedHouseholds(householdId, 'recipe:shared_update', payload, connectedIds);
-    }
-  }
+// Meal plan events
+export function emitMealPlanEvent(householdId: string, payload: MealPlanEventPayload): void {
+  emitToHousehold(householdId, 'meal-plan:update', payload);
+}
+
+// Shopping list events (payload is intentionally empty — clients just refetch)
+export function emitShoppingListUpdate(householdId: string): void {
+  emitToHousehold(householdId, 'shopping-list:update', {});
 }
 
 // File events
@@ -203,6 +196,10 @@ export function emitFileEvent(householdId: string, payload: FileEventPayload): v
   if (payload.folderId) {
     emitToRoom(`folder:${payload.folderId}`, 'file:update', payload);
   }
+}
+
+export function emitFileDeleted(householdId: string, payload: { fileId?: string; folderId?: string }): void {
+  emitToHousehold(householdId, 'file:delete', { fileId: payload.fileId, parentId: payload.folderId });
 }
 
 // Notification events
@@ -220,19 +217,23 @@ export function emitListEvent(householdId: string, payload: ListEventPayload): v
   emitToRoom(`list:${payload.listId}`, 'list:update', payload);
 }
 
+export function emitListDeleted(householdId: string, listId: string): void {
+  emitToHousehold(householdId, 'list:delete', { listId });
+}
+
 // Device events
 export function emitDeviceEvent(householdId: string, payload: DeviceEventPayload): void {
   emitToHousehold(householdId, 'device:update', payload);
 }
 
-// Sync events
-export function emitSyncEvent(householdId: string, payload: SyncEventPayload): void {
-  emitToHousehold(householdId, 'sync:update', payload);
-}
-
 // Household-wide events
 export function emitHouseholdEvent(householdId: string, event: string, data: unknown): void {
   emitToHousehold(householdId, event, data);
+}
+
+// Household settings/membership changed — clients refetch household + members.
+export function emitHouseholdUpdated(householdId: string): void {
+  emitToHousehold(householdId, 'household:update', { householdId });
 }
 
 // User online/offline status

@@ -18,20 +18,6 @@ export const registerFormSchema = z.object({
 });
 export type RegisterFormData = z.infer<typeof registerFormSchema>;
 
-export const forgotPasswordFormSchema = z.object({
-  email: z.string().email('Invalid email address'),
-});
-export type ForgotPasswordFormData = z.infer<typeof forgotPasswordFormSchema>;
-
-export const resetPasswordFormSchema = z.object({
-  password: z.string().min(1, 'Password is required'),
-  confirmPassword: z.string(),
-}).refine((data) => data.password === data.confirmPassword, {
-  message: "Passwords don't match",
-  path: ['confirmPassword'],
-});
-export type ResetPasswordFormData = z.infer<typeof resetPasswordFormSchema>;
-
 // Setup forms
 export const setupHouseholdFormSchema = z.object({
   name: z.string().min(1, 'Household name is required').max(255),
@@ -71,9 +57,6 @@ export const recipeFormSchema = z.object({
   servings: z.number().min(1, 'Servings must be at least 1').optional(),
   prepTime: z.number().min(0).optional(),
   cookTime: z.number().min(0).optional(),
-  prepTimeMinutes: z.number().min(0).optional(),
-  cookTimeMinutes: z.number().min(0).optional(),
-  difficulty: z.enum(['easy', 'medium', 'hard']).optional(),
   ingredients: z.array(z.object({
     name: z.string(),
     amount: z.preprocess(

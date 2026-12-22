@@ -51,8 +51,8 @@ coverage/
 .parcel-cache/
 *.tsbuildinfo
 
-# Drizzle migrations (local dev)
-drizzle/
+# Drizzle migrations are committed (backend/drizzle) — the installer runs
+# `db:migrate` against them.
 
 # Storage (local dev data)
 backend/storage/
@@ -93,3 +93,12 @@ models/
 walkthrough/
 .mcp.json
 backend/bin/
+
+# tesseract.js downloads its ~5MB language model at runtime. It is cached under
+# STORAGE_PATH, but older checkouts (and any run with a different CWD) can leave
+# a copy in the working tree.
+*.traineddata
+*.traineddata.gz
+
+# Subagent-driven-development scratch (ledgers, briefs, review packages)
+.superpowers/

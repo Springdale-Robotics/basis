@@ -7,8 +7,8 @@ import {
   jsonb,
   pgEnum,
 } from 'drizzle-orm/pg-core';
-import { households } from './households';
-import { users } from './users';
+import { households } from './households.js';
+import { users } from './users.js';
 
 export const notificationTypeEnum = pgEnum('notification_type', [
   'low_stock',
@@ -45,6 +45,12 @@ export interface NotificationData {
   minQuantity?: number;
   unit?: string;
   actions?: NotificationAction[];
+  // Expiry-specific data — stockId + urgency key the worker's dedupe
+  // (one notification per tranche per urgency level, not one per day).
+  stockId?: string;
+  urgency?: 'warning' | 'urgent' | 'expired';
+  // Event-reminder data — keys per-occurrence dedupe for recurring events
+  occurrenceStartTime?: string;
   // Leftover-specific data
   leftoverId?: string;
   leftoverName?: string;

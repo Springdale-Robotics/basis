@@ -54,8 +54,8 @@ export async function setupRoutes(app: FastifyInstance): Promise<void> {
       .insert(households)
       .values({
         name: input.householdName,
-        timezone: input.timezone,
         settings: {
+          timezone: input.timezone,
           enabledFeatures: {
             calendar: true,
             recipes: true,
@@ -99,10 +99,10 @@ export async function setupRoutes(app: FastifyInstance): Promise<void> {
       request.headers['user-agent']
     );
 
-    // Set session cookie
-    reply.setCookie('session', session.token, {
+    // Set session cookie (sessions are keyed by id, not a token)
+    reply.setCookie('session', session.id, {
       httpOnly: true,
-      secure: config.NODE_ENV === 'production',
+      secure: request.protocol === 'https',
       sameSite: 'lax',
       path: '/',
       maxAge: config.SESSION_MAX_AGE_MS / 1000,
@@ -145,7 +145,7 @@ export async function setupRoutes(app: FastifyInstance): Promise<void> {
   });
 
   // Create household during setup
-  app.post('/household', async (request, reply) => {
+  app.post('/household', async (request, _reply) => {
     // Check if any household already exists
     const existingHouseholds = await db
       .select({ id: households.id })
@@ -256,7 +256,7 @@ export async function setupRoutes(app: FastifyInstance): Promise<void> {
     // Set session cookie
     reply.setCookie('session', session.id, {
       httpOnly: true,
-      secure: config.NODE_ENV === 'production',
+      secure: request.protocol === 'https',
       sameSite: 'lax',
       path: '/',
       maxAge: config.SESSION_MAX_AGE_MS / 1000,
@@ -276,7 +276,7 @@ export async function setupRoutes(app: FastifyInstance): Promise<void> {
   // Configure remote access during setup
   app.post('/remote-access', async (request) => {
     const schema = z.object({
-      mode: z.enum(['local', 'cloudflare', 'tailscale', 'custom']),
+      mode: z.enum(['local', 'cloudflare', 'tailscale', 'custom', 'basis_remote']),
       config: z.record(z.unknown()).optional(),
     });
 

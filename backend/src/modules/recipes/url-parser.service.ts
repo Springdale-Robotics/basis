@@ -1,5 +1,6 @@
 import * as cheerio from 'cheerio';
-import type { ParsedRecipe, ParsedIngredient, IngredientGroup } from '../../db/schema/recipes.js';
+import type { ParsedRecipe, ParsedIngredient } from '../../db/schema/recipes.js';
+import { safeFetch } from '../../lib/ssrf.js';
 // Raw-string emission. URL extractors return ingredients as
 // `{name: rawString}` only — the downstream session re-parses each via CRF
 // (see processUrlImportSession). Keeping URL parsing regex-free here means
@@ -26,21 +27,20 @@ export interface UrlParseResult {
 export async function parseRecipeFromUrl(url: string): Promise<UrlParseResult> {
   const warnings: string[] = [];
 
-  // Fetch the URL
+  // safeFetch validates every redirect hop (not just this URL), bounds how
+  // long we'll wait, and caps the body. Left to a bare fetch this held the
+  // request open indefinitely against a server that never replied.
   let html: string;
   try {
-    const response = await fetch(url, {
+    const { body } = await safeFetch(url, {
+      timeoutMs: 15_000,
+      maxBytes: 5 * 1024 * 1024,
       headers: {
         'User-Agent': 'Mozilla/5.0 (compatible; Basis/1.0)',
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
       },
     });
-
-    if (!response.ok) {
-      throw new Error(`Failed to fetch URL: ${response.status} ${response.statusText}`);
-    }
-
-    html = await response.text();
+    html = body.toString('utf8');
   } catch (error) {
     throw new Error(`Failed to fetch URL: ${error instanceof Error ? error.message : 'Unknown error'}`);
   }
@@ -188,6 +188,7 @@ function parseSchemaOrgRecipe(data: Record<string, unknown>, sourceUrl: string):
 async function tryRecipeClipper(html: string, sourceUrl: string, warnings: string[]): Promise<UrlParseResult | null> {
   try {
     // Dynamic import to handle potential loading issues
+    // @ts-ignore - @julianpoy/recipe-clipper ships no type declarations
     const clipperModule = await import('@julianpoy/recipe-clipper');
     const RecipeClipper = clipperModule.default || clipperModule;
 

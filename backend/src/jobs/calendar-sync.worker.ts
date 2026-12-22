@@ -2,11 +2,11 @@ import { Job } from 'bullmq';
 import { db } from '../config/database.js';
 import { calendars } from '../db/schema/index.js';
 import { eq, and, isNotNull } from 'drizzle-orm';
-import { syncCalendarFromGoogle } from '../modules/calendars/google-sync.service.js';
+import { syncCalendarFromGoogle, describeGoogleSyncError } from '../modules/calendars/google-sync.service.js';
 import { syncCalendarFromOutlook } from '../modules/calendars/outlook-sync.service.js';
 import { emitHouseholdEvent } from '../websocket/events.js';
 import { logger } from '../lib/logger.js';
-import { queueNotification } from './index.js';
+import { queueNotification, queueOutboundSweep } from './index.js';
 
 export interface CalendarSyncJobData {
   type: 'sync_all' | 'sync_single';
@@ -83,6 +83,18 @@ export async function processCalendarSyncJob(job: Job<CalendarSyncJobData>): Pro
         if (calendar.syncProvider === 'google') {
           calendarLog.info('Syncing from Google Calendar');
           syncResult = await syncCalendarFromGoogle(calendar.id, calendar.householdId);
+
+          // Push local changes right after pulling remote ones, so the sweep
+          // always works from freshly stamped remote_updated values. This is
+          // the outbound sweep's floor — the hourly tick guarantees pending
+          // changes get pushed at least once an hour, even with no other
+          // trigger wired up yet. Cheap to call unconditionally: the sweep's
+          // own isOutboundCalendar gate (Task 3) no-ops for anything not
+          // both synced and writable. Since the 0019 unlock migration, an
+          // ordinary Google calendar satisfies that, so this call now does
+          // real work every time — it only no-ops for the rare Google
+          // calendar with isReadOnly forced back to true by hand.
+          await queueOutboundSweep(calendar.id);
         } else if (calendar.syncProvider === 'outlook') {
           calendarLog.info('Syncing from Outlook Calendar');
           syncResult = await syncCalendarFromOutlook(calendar.id, calendar.householdId);
@@ -107,7 +119,15 @@ export async function processCalendarSyncJob(job: Job<CalendarSyncJobData>): Pro
 
         calendarLog.info(syncResult, 'Calendar sync completed');
       } catch (error) {
-        const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+        // Google-specific advice (the "Testing" consent screen expiry) must
+        // not leak onto an Outlook failure, which has its own unrelated
+        // invalid_grant-shaped errors.
+        const errorMessage =
+          calendar.syncProvider === 'google'
+            ? describeGoogleSyncError(error)
+            : error instanceof Error
+              ? error.message
+              : 'Unknown error';
         calendarLog.error({ error }, 'Failed to sync calendar');
 
         results.push({
