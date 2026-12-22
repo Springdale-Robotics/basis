@@ -13,7 +13,7 @@ import { parseRecipeTextWithConfidence } from '../../src/modules/recipes/recipe-
  */
 
 /** Verbatim transcription of both sides of the Spoon Bread card. */
-const CARD_FRONT = `Spoon Bread -Donna James
+const CARD_FRONT = `Spoon Bread -Robin Ames
 2 eggs
 1-1/2 c (6oz) Mild Cheddar, divided
 1 can (8oz) Cream style corn
@@ -31,7 +31,7 @@ describe('parseRecipeTextWithConfidence: a card photographed front and back', ()
   const result = parseRecipeTextWithConfidence([CARD_FRONT, CARD_BACK].join('\n\n'));
 
   it('takes the title from the first line', () => {
-    expect(result.recipe.title).toBe('Spoon Bread -Donna James');
+    expect(result.recipe.title).toBe('Spoon Bread -Robin Ames');
   });
 
   it('stops the ingredients where the quantities stop', () => {
@@ -216,7 +216,7 @@ describe('parseRecipeTextWithConfidence: a reader that writes markdown', () => {
    */
   const MARKDOWN = [
     '**Title:**',
-    'Spoon Bread - Donna James',
+    'Spoon Bread - Robin Ames',
     '',
     '**Ingredients:**',
     '- 2 eggs',
@@ -231,7 +231,7 @@ describe('parseRecipeTextWithConfidence: a reader that writes markdown', () => {
 
   it('reads the title from beneath its label', () => {
     // "**Title:**" is a label for the line under it, not a name.
-    expect(result.recipe.title).toBe('Spoon Bread - Donna James');
+    expect(result.recipe.title).toBe('Spoon Bread - Robin Ames');
   });
 
   it('sees bulleted lines as the ingredients they are', () => {

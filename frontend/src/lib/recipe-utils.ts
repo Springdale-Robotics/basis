@@ -163,7 +163,7 @@ export function deduplicateIngredientMatches<M extends MatchWithConfidence>(
  * order — per-page structure would conflict, and the method often runs across
  * the pages ("Add 1 c." / "cheese, both corns…") — led by the first page's
  * structured title. Without that title the parser takes the card's whole
- * first line, attribution and all ("Spoon Bread —Donna James").
+ * first line, attribution and all ("Spoon Bread —Robin Ames").
  */
 export function combinePagesForEditing(
   pages: Array<{ rawText: string; parsedContent: ParsedContent | null }>

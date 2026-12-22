@@ -13,7 +13,7 @@ import { parseRecipeFromText } from '../../src/modules/image-parse/extractors/re
  */
 
 /** Verbatim transcription of the Spoon Bread card by qwen2.5vl:7b. */
-const SPOON_BREAD = `Spoon Bread -Donna James
+const SPOON_BREAD = `Spoon Bread -Robin Ames
 2 eggs
 1-1/2 c (6oz) Mild Cheddar, divided
 1 can (8oz) Cream style corn
@@ -27,7 +27,7 @@ describe('parseRecipeFromText: a card with no section headings', () => {
   const parsed = parseRecipeFromText(SPOON_BREAD);
 
   it('takes the first line as the title', () => {
-    expect(parsed.title).toBe('Spoon Bread -Donna James');
+    expect(parsed.title).toBe('Spoon Bread -Robin Ames');
   });
 
   it('keeps every quantity line as an ingredient', () => {
