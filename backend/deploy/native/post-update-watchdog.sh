@@ -20,6 +20,12 @@
 # was left crash-looping under systemd Restart=always, with recovery entirely
 # manual. This makes the common failure self-healing.
 #
+# Changing this file does NOT reach existing boxes through the Update button:
+# install.sh installs it root-owned (the unit runs it as root), so the updater,
+# running as the basis user, can't replace it. Changes arrive only when
+# install.sh is re-run. Put anything an update must deliver in the update
+# script (installer-commands.ts) instead; see prune-old-versions.sh.
+#
 # It rolls back CODE only. The DB pre-update snapshot is NOT auto-restored:
 # forward migrations are usually additive, so the old code runs fine against the
 # new schema, and auto-restoring would silently discard anything written since

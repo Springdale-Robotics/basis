@@ -155,6 +155,12 @@ export interface ParsedRecipeIngredient {
   unit?: string;
   notes?: string;
   confidence: number;
+  /**
+   * The line exactly as it was read from the photo, kept when the pieces above
+   * were parsed out of it. The review text shows this rather than rebuilding
+   * the line from the pieces, which loses whatever the parser didn't capture.
+   */
+  text?: string;
 }
 
 export interface ParsedCalendarEvent {

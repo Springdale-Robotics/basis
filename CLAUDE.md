@@ -35,6 +35,8 @@ cd frontend && npm run lint         # Frontend ESLint
 
 **Single test file:** `cd backend && npx vitest run path/to/test.ts`
 
+Local backend test runs never touch the dev data: `vitest.config.ts` points them at their own database (the dev database's name plus `_test`, created and migrated on each run by `test/global-setup.ts`) and Redis database 15, emptied on each run. CI keeps its own throwaway services.
+
 ## Architecture
 
 ### Backend (Fastify + TypeScript)
