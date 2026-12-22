@@ -33,6 +33,10 @@ function getMatchReasonLabel(reason: MatchReason | undefined): string | null {
     case 'synonym': return 'Synonym';
     case 'contains': return 'Similar';
     case 'fuzzy': return 'Fuzzy match';
+    // Same ingredient, different form — dried vs canned chickpeas. Offered
+    // near the top of the list but never linked automatically, because which
+    // one the household actually stocks is theirs to say.
+    case 'related': return 'Different form';
     default: return null;
   }
 }
@@ -44,6 +48,7 @@ function getMatchReasonVariant(reason: MatchReason | undefined): 'default' | 'se
     case 'synonym': return 'default';
     case 'contains': return 'secondary';
     case 'fuzzy': return 'outline';
+    case 'related': return 'secondary';
     default: return 'outline';
   }
 }
@@ -101,16 +106,21 @@ export function IngredientMatchRow({ match, onUpdate, onCreateNew }: IngredientM
     staleTime: 60000,
   });
 
-  // Fetch match suggestions for this ingredient
+  // The session already carries suggestions for every ingredient, computed in
+  // the same pass that produced the matches. Fetching them again per row meant
+  // one request per ingredient — a bulk review of 200 deduped ingredients was
+  // 200 requests, each re-scanning the household's whole catalog. Only ask the
+  // server when this row has nothing, and only once the user opens the picker.
   const { data: suggestionsData } = useQuery({
     queryKey: ['ingredient-suggestions', match.parsedName, match.parsedUnit],
     queryFn: () => recipesApi.matchIngredient(match.parsedName, match.parsedUnit),
     staleTime: 60000,
+    enabled: open && !match.suggestions?.length,
   });
 
   const items = itemsData?.items || [];
   const areas = areasData?.areas || [];
-  const suggestions = suggestionsData?.suggestions || match.suggestions || [];
+  const suggestions = match.suggestions?.length ? match.suggestions : (suggestionsData?.suggestions || []);
 
   const handleSelect = (itemId: string, itemName: string) => {
     // With density-based conversions, just link directly
@@ -163,6 +173,11 @@ export function IngredientMatchRow({ match, onUpdate, onCreateNew }: IngredientM
   const isLinked = !!match.matchedItemId;
   const confidence = match.confidence ?? (suggestions[0]?.confidence ?? 0);
   const matchReason = match.matchReason ?? suggestions[0]?.matchReason;
+
+  // Best existing item for this ingredient, if there is a plausible one. Shown
+  // in the create form so the user doesn't add a second "Olive Oil" without
+  // ever being told the first one exists.
+  const closestExisting = suggestions.find((s) => s.confidence >= 0.6);
 
   return (
     <div className={cn(
@@ -381,6 +396,31 @@ export function IngredientMatchRow({ match, onUpdate, onCreateNew }: IngredientM
                       <X className="h-4 w-4" />
                     </Button>
                   </div>
+
+                  {/* The catalog is the foundation everything else is built on,
+                      and near-duplicates are far easier to avoid than to merge
+                      later. The suggestions are already loaded, so say so. */}
+                  {closestExisting && (
+                    <Alert>
+                      <AlertCircle className="h-4 w-4" />
+                      <AlertDescription className="space-y-2">
+                        <p>
+                          You already have <span className="font-medium">{closestExisting.name}</span>.
+                          Link to it instead of creating a second item?
+                        </p>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => {
+                            handleSelect(closestExisting.itemId, closestExisting.name);
+                            resetCreateForm();
+                          }}
+                        >
+                          Link to {closestExisting.name}
+                        </Button>
+                      </AlertDescription>
+                    </Alert>
+                  )}
 
                   <div className="space-y-3">
                     <div className="space-y-1.5">

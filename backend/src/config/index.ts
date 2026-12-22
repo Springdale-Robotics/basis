@@ -100,6 +100,7 @@ const envSchema = z.object({
   // (deduped) so operators aren't blind to what breaks in production. Point it
   // at a webhook, a Sentry-compatible endpoint, a relay, etc.
   ERROR_WEBHOOK_URL: z.string().url().optional(),
+  ERROR_WEBHOOK_SECRET: z.string().optional(),
 
   // Ollama connection (used by VLM-LLM service)
   OLLAMA_HOST: z.string().default('http://localhost:11434'),
@@ -119,11 +120,21 @@ const envSchema = z.object({
   HANDWRITING_OCR_API_URL: z.string().default('https://api.handwritingocr.com'),
 
   // Image parsing configuration
-  IMAGE_PARSE_PROVIDER: z.enum(['vlm-llm', 'handwriting-ocr', 'auto']).default('auto'),
+  IMAGE_PARSE_PROVIDER: z.enum(['vlm-llm', 'handwriting-ocr', 'ollama-vision', 'auto']).default('auto'),
+  // Generous on purpose: a real generate request blocks through the model load
+  // (Ollama reports it as load_duration inside the response), and a 5.5GB
+  // vision model off a cold disk can take a couple of minutes to come up.
   IMAGE_PARSE_TIMEOUT_MS: z.coerce.number().default(180000), // 3 minutes for CPU processing
   IMAGE_PARSE_MAX_SIZE_MB: z.coerce.number().default(10),
-  IMAGE_PARSE_SESSION_TTL_HOURS: z.coerce.number().default(24),
   IMAGE_PARSE_REQUIRE_AI: z.coerce.boolean().default(false),
+
+  // Receipt OCR / inventory import (Tesseract transcription + LLM structuring)
+  RECEIPT_MAX_SIZE_MB: z.coerce.number().default(15),
+  RECEIPT_OCR_LANG: z.string().default('eng'),
+  RECEIPT_OCR_TIMEOUT_MS: z.coerce.number().default(120000),
+  RECEIPT_STRUCTURE_TIMEOUT_MS: z.coerce.number().default(300000),
+  RECEIPT_IMAGE_RETENTION_DAYS: z.coerce.number().default(7),
+  RECEIPT_SCAN_RETENTION_DAYS: z.coerce.number().default(30),
 
   // Basis Remote — the paid lastname.home-basis.com tunnel service. The box
   // redeems claim codes and sends heartbeats against this control plane.

@@ -12,6 +12,9 @@ import {
   createOAuth2Client,
   getAuthUrl,
   getTokensFromCode,
+  describeGoogleSyncError,
+  getGoogleCalendarAccessRole,
+  isWritableGoogleAccessRole,
   listGoogleCalendars,
   syncCalendarFromGoogle,
 } from './google-sync.service.js';
@@ -22,6 +25,7 @@ import {
   listOutlookCalendars,
   syncCalendarFromOutlook,
 } from './outlook-sync.service.js';
+import { googleRedirectUri, relayStartUrl } from './relay.js';
 
 const OAUTH_STATE_TTL = 600; // 10 minutes
 
@@ -62,17 +66,14 @@ export async function syncRoutes(app: FastifyInstance): Promise<void> {
         JSON.stringify(stateData)
       );
 
-      // Get the redirect URI from the request
-      const protocol = request.headers['x-forwarded-proto'] || 'http';
-      const host = request.headers['x-forwarded-host'] || request.headers.host;
-      const redirectUri = `${protocol}://${host}/api/v1/calendars/sync/google/callback`;
+      const redirectUri = googleRedirectUri();
 
       const oauth2Client = createOAuth2Client(redirectUri);
       const authUrl = getAuthUrl(oauth2Client, state);
 
       return {
         success: true,
-        data: { authUrl },
+        data: { authUrl, relayStart: relayStartUrl() },
       };
     }
   );
@@ -105,10 +106,7 @@ export async function syncRoutes(app: FastifyInstance): Promise<void> {
         householdId: string;
       };
 
-      // Get the redirect URI
-      const protocol = request.headers['x-forwarded-proto'] || 'http';
-      const host = request.headers['x-forwarded-host'] || request.headers.host;
-      const redirectUri = `${protocol}://${host}/api/v1/calendars/sync/google/callback`;
+      const redirectUri = googleRedirectUri();
 
       try {
         const oauth2Client = createOAuth2Client(redirectUri);
@@ -122,7 +120,7 @@ export async function syncRoutes(app: FastifyInstance): Promise<void> {
           JSON.stringify(tokens)
         );
 
-        return reply.redirect('/settings/calendars/google/select');
+        return reply.redirect('/settings/calendars?select=google');
       } catch (err) {
         return reply.redirect('/settings/calendars?error=token_exchange_failed');
       }
@@ -148,7 +146,16 @@ export async function syncRoutes(app: FastifyInstance): Promise<void> {
         expiry_date: number;
       };
 
-      const googleCalendars = await listGoogleCalendars(tokens.access_token);
+      let googleCalendars;
+      try {
+        googleCalendars = await listGoogleCalendars(tokens.access_token);
+      } catch (err) {
+        // Google's refusals here are usually actionable by the household —
+        // the Calendar API not enabled on their project, consent revoked,
+        // a scope missing. Uncaught, they became a generic 500 and the
+        // picker rendered an empty dropdown with nothing to act on.
+        throw Errors.validation(describeGoogleSyncError(err));
+      }
 
       return {
         success: true,
@@ -184,6 +191,25 @@ export async function syncRoutes(app: FastifyInstance): Promise<void> {
         expiry_date: number;
       };
 
+      // Re-read the role directly from Google rather than trusting the
+      // picker's own filtering (if any) or the caller-supplied
+      // googleCalendarId's provenance. A calendar this Google account can
+      // only read — a partner's shared calendar, Holidays, a school
+      // calendar — must not come in writable: every outbound push against
+      // it would 403 forever, and a delete would 403 while the local row is
+      // already gone, letting the next pull recreate it. Done before the
+      // temporary tokens are deleted below: if this call throws on a
+      // transient Google hiccup, the household can still retry the OAuth
+      // completion step instead of being forced back through the entire
+      // consent flow.
+      let accessRole: string | undefined;
+      try {
+        accessRole = await getGoogleCalendarAccessRole(tokens.access_token, googleCalendarId);
+      } catch (err) {
+        throw Errors.validation(describeGoogleSyncError(err));
+      }
+      const isReadOnly = !isWritableGoogleAccessRole(accessRole);
+
       // Delete temporary tokens
       await redis.del(tempTokenKey);
 
@@ -200,10 +226,12 @@ export async function syncRoutes(app: FastifyInstance): Promise<void> {
           color: color || '#4285F4', // Google blue
           type: 'synced',
           isSynced: true,
-          // Pull-only: no push-to-provider path exists, so local edits would
-          // be silently clobbered by the next hourly pull. Read-only until
-          // real two-way sync ships.
-          isReadOnly: true,
+          // Two-way as of phase 2: local edits are discovered from state and
+          // pushed by the outbound sweep (see outbound-discovery.ts) — but
+          // only when this Google account can actually write to the
+          // calendar. isReadOnly reflects the real accessRole, not a
+          // blanket "Google calendars are editable" assumption.
+          isReadOnly,
           syncProvider: 'google',
           syncCredentials: encryptedCredentials,
           syncCalendarId: googleCalendarId,
@@ -452,7 +480,7 @@ export async function syncRoutes(app: FastifyInstance): Promise<void> {
           JSON.stringify(tokens)
         );
 
-        return reply.redirect('/settings/calendars/outlook/select');
+        return reply.redirect('/settings/calendars?select=outlook');
       } catch (err) {
         return reply.redirect('/settings/calendars?error=token_exchange_failed');
       }

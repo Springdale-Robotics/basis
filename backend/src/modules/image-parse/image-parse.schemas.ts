@@ -41,6 +41,7 @@ export const parsedRecipeIngredientSchema = z.object({
   unit: z.string().optional(),
   notes: z.string().optional(),
   confidence: z.number().min(0).max(1),
+  text: z.string().optional(),
 });
 
 // Recipe content schema
@@ -146,5 +147,6 @@ export const sessionResponseSchema = z.object({
   parsedContent: z.unknown().nullable(),
   parseWarnings: z.array(z.string()),
   createdAt: z.string(),
-  expiresAt: z.string(),
+  /** Vestigial: no longer written, and nothing ever enforced it. */
+  expiresAt: z.string().nullable().optional(),
 });

@@ -6,6 +6,7 @@ import { ThemeProvider } from './providers/ThemeProvider';
 import { WebSocketProvider } from './providers/WebSocketProvider';
 import { Toaster } from './components/ui/toaster';
 import { ErrorBoundary } from './components/shared/ErrorBoundary';
+import { UpdatePrompt } from './components/shared/UpdatePrompt';
 import { LoadingPage } from './components/shared/LoadingSpinner';
 
 import { AppShell } from './components/layout/AppShell';
@@ -32,9 +33,12 @@ const ConnectDevicePage = lazyPage(() => import('./pages/calendar/ConnectDeviceP
 const RecipesPage = lazyPage(() => import('./pages/recipes/RecipesPage'), 'RecipesPage');
 const RecipeDetailPage = lazyPage(() => import('./pages/recipes/RecipeDetailPage'), 'RecipeDetailPage');
 const CookModePage = lazyPage(() => import('./pages/recipes/CookModePage'), 'CookModePage');
+const CaptureRecipesPage = lazyPage(() => import('./pages/recipes/CaptureRecipesPage'), 'CaptureRecipesPage');
 const MealPlanPage = lazyPage(() => import('./pages/recipes/MealPlanPage'), 'MealPlanPage');
 const InventoryPage = lazyPage(() => import('./pages/inventory/InventoryPage'), 'InventoryPage');
 const ShoppingListPage = lazyPage(() => import('./pages/inventory/ShoppingListPage'), 'ShoppingListPage');
+const ReceiptScanPage = lazyPage(() => import('./pages/inventory/ReceiptScanPage'), 'ReceiptScanPage');
+const ReceiptsPage = lazyPage(() => import('./pages/inventory/ReceiptsPage'), 'ReceiptsPage');
 const TasksPage = lazyPage(() => import('./pages/tasks/TasksPage'), 'TasksPage');
 const RewardsPage = lazyPage(() => import('./pages/tasks/RewardsPage'), 'RewardsPage');
 const ListsPage = lazyPage(() => import('./pages/lists/ListsPage'), 'ListsPage');
@@ -85,12 +89,15 @@ export function App() {
 
                   {/* Recipes */}
                   <Route path="recipes" element={<RecipesPage />} />
+                  <Route path="recipes/capture" element={<CaptureRecipesPage />} />
                   <Route path="recipes/:id" element={<RecipeDetailPage />} />
                   <Route path="recipes/:id/cook" element={<CookModePage />} />
                   <Route path="meal-plan" element={<MealPlanPage />} />
 
                   {/* Inventory */}
                   <Route path="inventory" element={<InventoryPage />} />
+                  <Route path="inventory/receipts" element={<ReceiptsPage />} />
+                  <Route path="inventory/receipts/:id" element={<ReceiptScanPage />} />
                   <Route path="shopping-list" element={<ShoppingListPage />} />
 
                   {/* Tasks */}
@@ -124,6 +131,7 @@ export function App() {
               </Suspense>
               </ErrorBoundary>
               <Toaster />
+              <UpdatePrompt />
             </WebSocketProvider>
           </AuthProvider>
         </BrowserRouter>

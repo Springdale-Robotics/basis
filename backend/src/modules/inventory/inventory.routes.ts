@@ -1,7 +1,7 @@
 import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { db } from '../../config/database.js';
-import { inventoryAreas, inventoryItems, inventoryStock, shoppingList, leftovers, recipeIngredients, recipes } from '../../db/schema/index.js';
+import { inventoryAreas, inventoryItems, inventoryStock, shoppingList, leftovers, recipeIngredients, recipes, ingredientAliases } from '../../db/schema/index.js';
 import { eq, and, lt, lte, sql, isNotNull, isNull } from 'drizzle-orm';
 import { authMiddleware } from '../../middleware/auth.middleware.js';
 import { requireInventoryAccess, requireShoppingListAccess } from '../../middleware/permission.middleware.js';
@@ -60,6 +60,26 @@ async function assertHouseholdArea(areaId: string, householdId: string): Promise
     columns: { id: true },
   });
   if (!area) throw Errors.notFound('Area');
+}
+
+/**
+ * Bulk form of assertHouseholdArea for routes that accept many area ids at once.
+ * Null/undefined entries are ignored (they clear rather than set an area), and
+ * the distinct remainder is checked in a single query.
+ */
+async function assertHouseholdAreas(
+  areaIds: Array<string | null | undefined>,
+  householdId: string
+): Promise<void> {
+  const distinct = [...new Set(areaIds.filter((id): id is string => Boolean(id)))];
+  if (distinct.length === 0) return;
+
+  const found = await db
+    .select({ id: inventoryAreas.id })
+    .from(inventoryAreas)
+    .where(and(inArray(inventoryAreas.id, distinct), eq(inventoryAreas.householdId, householdId)));
+
+  if (found.length !== distinct.length) throw Errors.notFound('Area');
 }
 
 /**
@@ -462,6 +482,10 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
     async (request) => {
       const input = createItemSchema.parse(request.body);
 
+      if (input.defaultAreaId) {
+        await assertHouseholdArea(input.defaultAreaId, request.user!.householdId);
+      }
+
       // Generate internal ID if no barcode
       const internalId = input.barcode ? null : `HM-${randomBytes(3).toString('hex').toUpperCase()}`;
 
@@ -520,7 +544,13 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
       if (input.category !== undefined) updateData.category = input.category;
       if (input.keepInStock !== undefined) updateData.keepInStock = input.keepInStock;
       if (input.minStockQuantity !== undefined) updateData.minStockQuantity = input.minStockQuantity.toString();
-      if (input.defaultAreaId !== undefined) updateData.defaultAreaId = input.defaultAreaId;
+      if (input.defaultAreaId !== undefined) {
+        // A falsy value clears the default area and needs no ownership check.
+        if (input.defaultAreaId) {
+          await assertHouseholdArea(input.defaultAreaId, request.user!.householdId);
+        }
+        updateData.defaultAreaId = input.defaultAreaId;
+      }
       if (input.density !== undefined) updateData.density = input.density.toString();
       if (input.quantityUnitSizes !== undefined) {
         // Reject saves that would put the sizes map into a cycle (e.g.
@@ -727,6 +757,10 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
       const input = quickCreateItemSchema.parse(request.body);
 
       // Generate internal ID
+      if (input.defaultAreaId) {
+        await assertHouseholdArea(input.defaultAreaId, request.user!.householdId);
+      }
+
       const internalId = `HM-${randomBytes(3).toString('hex').toUpperCase()}`;
 
       const [item] = await db
@@ -752,6 +786,14 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
     { preHandler: [authMiddleware, requireInventoryAccess('edit')] },
     async (request) => {
       const input = batchCreateItemsSchema.parse(request.body);
+
+      // Verify every distinct area up front in one query rather than once per
+      // item — a batch can carry 50 items, and none of them should be inserted
+      // if any names an area from another household.
+      await assertHouseholdAreas(
+        input.items.map((itemData) => itemData.defaultAreaId),
+        request.user!.householdId
+      );
 
       const createdItems = [];
 
@@ -853,6 +895,14 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
         }
       }
 
+      // The area applies uniformly to every selected item, so it is checked
+      // once here rather than per item. It used to sit inside the loop, which
+      // issued the same lookup for all 50 items in a batch. (Predates the LLM
+      // work — came in with the defaultAreaId tenancy fix.)
+      if (input.updates.defaultAreaId) {
+        await assertHouseholdArea(input.updates.defaultAreaId, request.user!.householdId);
+      }
+
       const updatedItems = [];
       for (const itemId of input.itemIds) {
         const updateData: Record<string, unknown> = { updatedAt: new Date() };
@@ -867,6 +917,8 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
           updateData.minStockQuantity = input.updates.minStockQuantity.toString();
         }
         if (input.updates.defaultAreaId !== undefined) {
+          // Nullable schema: null clears the area. Ownership was checked once
+          // above, before the loop.
           updateData.defaultAreaId = input.updates.defaultAreaId;
         }
         if (input.updates.defaultUnit !== undefined) {
@@ -1545,6 +1597,13 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
         })
         .parse(request.body);
 
+      // This fallback area is written straight onto inventory_stock rows below,
+      // and inventory_stock's RLS policy constrains item_id only — nothing
+      // downstream would catch a foreign area.
+      if (defaultAreaId) {
+        await assertHouseholdArea(defaultAreaId, request.user!.householdId);
+      }
+
       // Get all checked items with itemId (can be added to inventory)
       const checkedItems = await db.query.shoppingList.findMany({
         where: and(
@@ -1893,6 +1952,68 @@ export async function inventoryRoutes(app: FastifyInstance): Promise<void> {
         emitShoppingListUpdate(request.user!.householdId);
       }
       return { success: true, data: { message: 'Item marked out of stock' } };
+    }
+  );
+
+  // ===== LEARNED INGREDIENT NAMES =====
+  //
+  // Recipe import records an alias when the user links an ingredient to an
+  // item whose name differs, and receipt scanning reads the same table. These
+  // rules then apply silently to every future import, so the household needs a
+  // way to see and undo them — a wrong one (say "butter" -> "Unsalted Butter"
+  // when they stock both) otherwise keeps mislinking with no way to find out.
+
+  app.get(
+    '/ingredient-aliases',
+    { preHandler: [authMiddleware, requireInventoryAccess('view')] },
+    async (request) => {
+      const rows = await db
+        .select({
+          id: ingredientAliases.id,
+          aliasName: ingredientAliases.aliasName,
+          aliasType: ingredientAliases.aliasType,
+          createdAt: ingredientAliases.createdAt,
+          itemId: inventoryItems.id,
+          itemName: inventoryItems.name,
+        })
+        .from(ingredientAliases)
+        .innerJoin(inventoryItems, eq(inventoryItems.id, ingredientAliases.canonicalItemId))
+        .where(eq(ingredientAliases.householdId, request.user!.householdId))
+        .orderBy(ingredientAliases.aliasName);
+
+      return {
+        success: true,
+        data: {
+          aliases: rows.map((row) => ({
+            ...row,
+            // The stored key is a normalization artefact and can carry
+            // punctuation left behind by descriptor stripping (", chicken
+            // breast"). It's frozen — other modules read the table with the
+            // same normalizer — so it's tidied for display only.
+            displayName: row.aliasName.replace(/^[\s,;:-]+|[\s,;:-]+$/g, '') || row.aliasName,
+          })),
+        },
+      };
+    }
+  );
+
+  app.delete<{ Params: { id: string } }>(
+    '/ingredient-aliases/:id',
+    { preHandler: [authMiddleware, requireInventoryAccess('edit')] },
+    async (request) => {
+      const [deleted] = await db
+        .delete(ingredientAliases)
+        .where(
+          and(
+            eq(ingredientAliases.id, request.params.id),
+            eq(ingredientAliases.householdId, request.user!.householdId)
+          )
+        )
+        .returning({ id: ingredientAliases.id });
+
+      if (!deleted) throw Errors.notFound('Learned ingredient name');
+
+      return { success: true, data: { message: 'Learned name removed' } };
     }
   );
 }
