@@ -5,10 +5,10 @@ import { describe, expect, it } from 'vitest';
 import { combinePagesForEditing } from '../../../frontend/src/lib/recipe-utils.js';
 
 const front = {
-  rawText: 'Spoon Bread —Donna James\n\n2 eggs\n1 c. sour cream\n\nBeat eggs in medium bowl. Add 1 c.',
+  rawText: 'Spoon Bread —Robin Ames\n\n2 eggs\n1 c. sour cream\n\nBeat eggs in medium bowl. Add 1 c.',
   parsedContent: {
     type: 'recipe' as const,
-    data: { title: 'Spoon Bread', description: 'Donna James', ingredients: [{ name: '2 eggs', confidence: 0.9 }], instructions: ['Beat eggs.'] },
+    data: { title: 'Spoon Bread', description: 'Robin Ames', ingredients: [{ name: '2 eggs', confidence: 0.9 }], instructions: ['Beat eggs.'] },
   },
 };
 const back = {
