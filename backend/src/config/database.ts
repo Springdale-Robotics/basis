@@ -30,6 +30,11 @@ interface RlsContext {
   reserved: ReservedSql | null;
 }
 
+/** The connection may be another household's by now. */
+function refuseLate(): never {
+  throw new Error('A database connection was used after its request gave it back');
+}
+
 const rlsStorage = new AsyncLocalStorage<RlsContext>();
 
 function effectiveDb(): Db {
@@ -51,7 +56,8 @@ export function beginRequestDbContext(): void {
 /**
  * Reserve a dedicated connection, switch it to the RLS role for `householdId`,
  * and point the current request's context holder at it — so `db` queries for
- * the rest of the request run RLS-scoped. Returns a release fn to call once.
+ * the rest of the request run RLS-scoped. Returns what gives it back, once
+ * however often it is called, and never inside a transaction.
  *
  * Leak defense: the connection's role/GUC are reset both at acquire time (in
  * case a crashed prior holder left it dirty) and on release, so a pooled
@@ -61,6 +67,8 @@ export async function enterRlsContext(householdId: string): Promise<() => Promis
   const holder = rlsStorage.getStore();
   const reserved = await sql.reserve();
   let scopedDb: Db;
+  let isOver = false;
+  const transactions = new Set<Promise<unknown>>();
   try {
     // A reserved connection is a stripped proxy: it lacks two things drizzle's
     // postgres-js driver needs. Backfill both, so `db` and `db.transaction()`
@@ -69,6 +77,7 @@ export async function enterRlsContext(householdId: string): Promise<() => Promis
     // (an unreleased reservation was exhausting the pool).
     const rawReserved = reserved as unknown as {
       options: unknown;
+      unsafe: (...args: unknown[]) => unknown;
       begin?: (...args: unknown[]) => Promise<unknown>;
     };
     // 1) `.options` (type parsers/serializers), read at drizzle construction.
@@ -77,8 +86,9 @@ export async function enterRlsContext(householdId: string): Promise<() => Promis
     //    a ReservedSql doesn't expose. Emulate it as BEGIN/COMMIT/ROLLBACK on
     //    this one pinned connection (the app never nests db.transaction).
     rawReserved.begin = (...args: unknown[]): Promise<unknown> => {
+      if (isOver) refuseLate();
       const fn = (typeof args[0] === 'function' ? args[0] : args[1]) as (c: unknown) => Promise<unknown>;
-      return (async () => {
+      const transaction = (async () => {
         await reserved`BEGIN`;
         try {
           const result = await fn(reserved);
@@ -93,7 +103,15 @@ export async function enterRlsContext(householdId: string): Promise<() => Promis
           throw err;
         }
       })();
+      transactions.add(transaction);
+      const ended = () => transactions.delete(transaction);
+      transaction.then(ended, ended);
+      return transaction;
     };
+    // 3) `.unsafe` — what drizzle sends every query with. Whoever kept the
+    //    handle past the end must not reach the next one's connection.
+    const send = rawReserved.unsafe;
+    rawReserved.unsafe = (...args) => (isOver ? refuseLate() : send(...args));
     await reserved`RESET ROLE`;
     await reserved`SET ROLE basis_rls`;
     await reserved`SELECT set_config('app.household_id', ${householdId}, false)`;
@@ -111,10 +129,10 @@ export async function enterRlsContext(householdId: string): Promise<() => Promis
     rlsStorage.enterWith({ db: scopedDb, reserved });
   }
 
-  let released = false;
-  return async () => {
-    if (released) return;
-    released = true;
+  const giveBack = async () => {
+    // Of several things awaited together one can fail, and the rest go on.
+    while (transactions.size > 0) await Promise.allSettled(transactions);
+    isOver = true;
     const ctx = holder ?? rlsStorage.getStore();
     if (ctx) {
       ctx.reserved = null; // effectiveDb() falls back to baseDb for any late use
@@ -128,6 +146,8 @@ export async function enterRlsContext(householdId: string): Promise<() => Promis
     }
     reserved.release();
   };
+  let given: Promise<void> | undefined;
+  return () => (given ??= giveBack());
 }
 
 /**
