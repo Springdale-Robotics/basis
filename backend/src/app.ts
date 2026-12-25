@@ -12,7 +12,8 @@ import { resolve as resolvePath, sep } from 'path';
 import { existsSync } from 'fs';
 
 import { config, isDev } from './config/index.js';
-import { beginRequestDbContext } from './config/database.js';
+import { holdConnectionWhileWorking } from './middleware/request-db.middleware.js';
+import { Errors } from './lib/errors.js';
 import { logger } from './lib/logger.js';
 import { requestIdMiddleware } from './middleware/request-id.middleware.js';
 import { csrfMiddleware, issueCsrfToken } from './middleware/csrf.middleware.js';
@@ -138,6 +139,16 @@ export async function buildApp(): Promise<FastifyInstance> {
       fileSize: config.MAX_UPLOAD_SIZE_MB * 1024 * 1024,
     },
   });
+  // An upload broken off before its handler reads it: the plugin would wait
+  // for ever, and the handler with it, holding its database connection.
+  app.addHook('preValidation', async (request) => {
+    if (!request.isMultipart()) return;
+    const { file } = request;
+    request.file = async (options) => {
+      if (request.raw.destroyed) throw Errors.validation('The upload was broken off');
+      return file.call(request, options);
+    };
+  });
 
   // Swagger documentation (development only)
   if (isDev) {
@@ -221,29 +232,15 @@ export async function buildApp(): Promise<FastifyInstance> {
     });
     await apiScope.register(fastifyCompress);
 
-    // Establish the per-request DB context holder as early as possible. Must be
-    // an onRequest hook so the AsyncLocalStorage store propagates to the
-    // handler; auth fills in the RLS-scoped connection once it knows the
-    // household. Until then (and for unauthenticated routes) db uses the base
-    // handle. See config/database.ts.
-    apiScope.addHook('onRequest', async () => {
-      beginRequestDbContext();
-    });
+    // The per-request DB context, as early as possible: auth fills in the
+    // RLS-scoped connection once it knows the household. Until then (and for
+    // unauthenticated routes) db uses the base handle. Gives the connection
+    // back when the request is over, however it ends.
+    holdConnectionWhileWorking(apiScope);
 
     // CSRF: seed a token cookie on safe requests, enforce the double-submit
     // header on state-changing ones. Scoped to the browser API only.
     apiScope.addHook('onRequest', csrfMiddleware);
-
-    // Release the request's RLS-scoped DB connection (reserved when auth
-    // resolved the household). onResponse fires at the end of every request —
-    // success or error — so the reserved connection is always returned to the
-    // pool with its role/GUC reset.
-    apiScope.addHook('onResponse', async (request) => {
-      if (request.rlsRelease) {
-        await request.rlsRelease();
-        request.rlsRelease = undefined;
-      }
-    });
 
     // Bootstrap endpoint so the SPA can obtain a token before its first
     // mutation (and refresh it after a 403). Also sets the cookie.

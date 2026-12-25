@@ -65,8 +65,8 @@ export function basicAuthMiddleware(scope: AppPasswordScope) {
     // Establish the RLS context for the rest of this CalDAV request, matching
     // the cookie-auth path. The app-password + user lookups above ran on the
     // base handle (before the household was known), as they must — like the
-    // session lookup in authMiddleware. The /dav scope's onRequest hook set up
-    // the context holder; released by its onResponse hook. Released in app.ts.
+    // session lookup in authMiddleware. The connection is
+    // given back by request-db.middleware.ts.
     if (!request.rlsRelease) {
       request.rlsRelease = await enterRlsContext(user.householdId);
     }

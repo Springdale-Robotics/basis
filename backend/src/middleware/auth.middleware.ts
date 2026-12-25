@@ -92,7 +92,7 @@ export async function authMiddleware(
   // Establish the per-request RLS context now that we know the household. From
   // here on, `db` queries in this request run as `basis_rls` scoped to this
   // household — a DB-level backstop under the app's own `where householdId`
-  // checks. The connection is released by the onResponse hook in app.ts.
+  // checks. The connection is given back by request-db.middleware.ts.
   // The session lookup above deliberately ran BEFORE this, on the base handle,
   // because we didn't yet know the household. Idempotent if auth runs twice.
   if (!request.rlsRelease) {
