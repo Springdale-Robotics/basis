@@ -102,7 +102,7 @@
     "fast-xml-parser": "^5.11.1",
     "tsdav": "^2.3.4",
     "tsx": "^4.23.15",
-    "typescript": "^5.4.3",
+    "typescript": "^7.1.2",
     "vitest": "^1.4.0"
   },
   "engines": {
